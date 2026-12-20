@@ -4,7 +4,7 @@ import { DeviceBusyError, NoMtpInterfaceError, UsbManager, usbManager, type Byte
 import { MTP_ROOT_HANDLE, MtpObjectFormat } from '@/lib/mtp/constants';
 import { TransferControl, TransferController, errorMessage, isAbortError } from '@/lib/mtp/transfer-control';
 import { UploadEntry, entriesFromFileList } from '@/utils/drop';
-import { getFileKind, type FileKind, type TypeFilter } from '@/utils/file-kind';
+import { getFileKind, isPreviewable, mimeTypeOf, type FileKind, type TypeFilter } from '@/utils/file-kind';
 
 export interface FileTransfer {
     id: string;
@@ -16,7 +16,16 @@ export interface FileTransfer {
     timestamp: number;
     speed?: number; // bytes per second
     direction: 'download' | 'upload';
+    /** Downloads: the Mac folder it was saved in, when known. */
+    savedIn?: string;
+    /** Downloads: the saved file can be opened in a browser tab. */
+    canOpen?: boolean;
+    /** Uploads: the phone folder the file landed in. */
+    phoneFolder?: { storageId: number; path: PathEntry[] };
 }
+
+/** Pickers share this id, so each one opens in the folder the user saved to last time. */
+const SAVE_PICKER_ID = 'webmtp-save';
 
 /**
  * Where the connection stands, so the connect screen can say what to do next.
@@ -170,6 +179,8 @@ export function useMtp() {
     const activeDownloadsRef = useRef(0);
 
     const controllersRef = useRef<Map<string, TransferController>>(new Map());
+    /** Completed downloads that can be reopened, by transfer id. */
+    const savedFilesRef = useRef<Map<string, FileSystemFileHandle>>(new Map());
 
     const clearError = useCallback(() => setError(null), []);
 
@@ -509,6 +520,19 @@ export function useMtp() {
         if (index < pathStack.length - 1) pushPath(pathStack.slice(0, index + 1));
     }, [pathStack, pushPath]);
 
+    /** Shows a phone folder given its full breadcrumb trail, switching storage if needed. */
+    const openPhoneFolder = useCallback((storageId: number, path: PathEntry[]) => {
+        if (storageId !== locationRef.current.storageId) setCurrentStorageId(storageId);
+        clearSelection();
+        setTypeFilter('all');
+        setSearchQuery('');
+        setNav(prev => {
+            const stacks = [...prev.stacks.slice(0, prev.index + 1), path];
+            return { stacks, index: stacks.length - 1 };
+        });
+        void loadFiles(storageId, path.at(-1)?.handle ?? MTP_ROOT_HANDLE);
+    }, [clearSelection, loadFiles]);
+
     const goHome = useCallback(() => {
         if (pathStack.length > 0) pushPath([]);
     }, [pathStack, pushPath]);
@@ -538,6 +562,30 @@ export function useMtp() {
 
     const patchTransfer = useCallback((id: string, patch: Partial<FileTransfer>) => {
         setTransfers(prev => prev.map(t => t.id === id ? { ...t, ...patch } : t));
+    }, []);
+
+    /** Keeps a finished download's file handle so the transfer list can open it again. */
+    const rememberSavedFile = useCallback((id: string, handle: FileSystemFileHandle, folder: string | undefined) => {
+        savedFilesRef.current.set(id, handle);
+        patchTransfer(id, { savedIn: folder, canOpen: isPreviewable(handle.name) });
+    }, [patchTransfer]);
+
+    /** Opens a finished download in a new browser tab. */
+    const openTransfer = useCallback(async (id: string) => {
+        const handle = savedFilesRef.current.get(id);
+        if (!handle) return;
+        // Open the tab during the click, so popup blockers allow it, then point it at the file.
+        const tab = window.open('', '_blank');
+        try {
+            const saved = await handle.getFile();
+            const url = URL.createObjectURL(new Blob([saved], { type: saved.type || mimeTypeOf(handle.name) }));
+            if (tab) tab.location.href = url;
+            else window.location.assign(url);
+            setTimeout(() => URL.revokeObjectURL(url), 5 * 60_000);
+        } catch (err) {
+            tab?.close();
+            setError(`Could not open ${handle.name}. It may have been moved or deleted. (${errorMessage(err)})`);
+        }
     }, []);
 
     /** Registers transfers as pending, each with its own pause/cancel controller. */
@@ -640,7 +688,7 @@ export function useMtp() {
         let target: FileSystemFileHandle | null = null;
         if (window.showSaveFilePicker) {
             try {
-                target = await window.showSaveFilePicker({ suggestedName: file.filename });
+                target = await window.showSaveFilePicker({ suggestedName: file.filename, id: SAVE_PICKER_ID, startIn: 'downloads' });
             } catch (err) {
                 if (isAbortError(err)) return; // the user closed the dialog
                 target = null; // e.g. activation expired: fall back to an in-memory download
@@ -648,7 +696,7 @@ export function useMtp() {
         }
 
         const [transfer] = addTransfers([{ filename: file.filename, total: file.compressedSize, direction: 'download' }]);
-        await runTransfer(transfer, async (onProgress, control) => {
+        const saved = await runTransfer(transfer, async (onProgress, control) => {
             if (!target) return saveViaBlob(file, onProgress, control);
             // Only clean up files this download created; an existing file the user chose to
             // replace keeps its old contents when the download fails.
@@ -657,7 +705,8 @@ export function useMtp() {
                 if (createdEmpty) await target.remove?.();
             });
         });
-    }, [addTransfers, runTransfer]);
+        if (saved && target) rememberSavedFile(transfer.id, target, undefined);
+    }, [addTransfers, runTransfer, rememberSavedFile]);
 
     const downloadMultiple = useCallback(async (handles: number[]) => {
         const selected = handles
@@ -683,7 +732,7 @@ export function useMtp() {
 
         let root: FileSystemDirectoryHandle;
         try {
-            root = await window.showDirectoryPicker({ mode: 'readwrite' });
+            root = await window.showDirectoryPicker({ mode: 'readwrite', id: SAVE_PICKER_ID, startIn: 'downloads' });
         } catch (err) {
             if (isAbortError(err)) return; // the user closed the dialog
             setError('Cannot access the selected folder. Try creating a new folder inside it and selecting that one instead.');
@@ -691,19 +740,19 @@ export function useMtp() {
         }
 
         // Recreate the folder structure locally and collect every file to download.
-        const jobs: Array<{ file: MtpObjectInfo; dir: FileSystemDirectoryHandle }> = [];
-        const collect = async (items: MtpObjectInfo[], dir: FileSystemDirectoryHandle) => {
+        const jobs: Array<{ file: MtpObjectInfo; dir: FileSystemDirectoryHandle; folder: string }> = [];
+        const collect = async (items: MtpObjectInfo[], dir: FileSystemDirectoryHandle, folder: string) => {
             for (const item of items) {
                 if (isFolder(item)) {
                     const subDir = await dir.getDirectoryHandle(item.filename, { create: true });
-                    await collect(await mtpDevice.listObjects(storageId, item.handle), subDir);
+                    await collect(await mtpDevice.listObjects(storageId, item.handle), subDir, `${folder} › ${item.filename}`);
                 } else {
-                    jobs.push({ file: item, dir });
+                    jobs.push({ file: item, dir, folder });
                 }
             }
         };
         try {
-            await collect(selected, root);
+            await collect(selected, root, root.name);
         } catch (err) {
             console.error(err);
             setError(`Could not prepare the download: ${errorMessage(err)}`);
@@ -711,15 +760,17 @@ export function useMtp() {
         }
 
         const queued = addTransfers(jobs.map(({ file }) => ({ filename: file.filename, total: file.compressedSize, direction: 'download' as const })));
-        for (const [i, { file, dir }] of jobs.entries()) {
-            await runTransfer(queued[i], async (onProgress, control) => {
+        for (const [i, { file, dir, folder }] of jobs.entries()) {
+            let target: FileSystemFileHandle | null = null;
+            const saved = await runTransfer(queued[i], async (onProgress, control) => {
                 // Never overwrite a file that already exists in the chosen folder.
                 const name = await uniqueFileName(dir, file.filename);
-                const target = await dir.getFileHandle(name, { create: true });
+                target = await dir.getFileHandle(name, { create: true });
                 await saveToHandle(file, target, onProgress, control, () => dir.removeEntry(name));
             });
+            if (saved && target) rememberSavedFile(queued[i].id, target, folder);
         }
-    }, [files, addTransfers, runTransfer]);
+    }, [files, addTransfers, runTransfer, rememberSavedFile]);
 
     const uploadFiles = useCallback(async (input: FileList | UploadEntry[]) => {
         const { storageId, parent } = locationRef.current;
@@ -757,20 +808,29 @@ export function useMtp() {
             return resolved;
         };
 
+        const basePath = pathStack;
         for (const [i, { file, relativePath }] of entries.entries()) {
-            await runTransfer(queued[i], async (onProgress, control) => {
-                const folderPath = relativePath.split('/').slice(0, -1).join('/');
-                const destination = await ensureFolder(folderPath);
+            const folderNames = relativePath.split('/').slice(0, -1);
+            const sent = await runTransfer(queued[i], async (onProgress, control) => {
+                const destination = await ensureFolder(folderNames.join('/'));
                 const modified = file.lastModified ? new Date(file.lastModified) : new Date();
                 await mtpDevice.uploadFile(file, file.name, destination, storageId, onProgress, control, modified);
             });
+            if (sent) {
+                // The breadcrumb trail to the folder the file landed in, for "Show on phone".
+                const path = [...basePath];
+                for (let depth = 1; depth <= folderNames.length; depth++) {
+                    path.push({ handle: await ensureFolder(folderNames.slice(0, depth).join('/')), name: folderNames[depth - 1] });
+                }
+                patchTransfer(queued[i].id, { phoneFolder: { storageId, path } });
+            }
         }
 
         // Show the new files, unless the user has moved on to another folder meanwhile.
         const now = locationRef.current;
         if (now.storageId === storageId && now.parent === parent) await refresh();
         void refreshStorages().catch(() => { });
-    }, [addTransfers, runTransfer, refresh, refreshStorages]);
+    }, [addTransfers, runTransfer, refresh, refreshStorages, pathStack, patchTransfer]);
 
     // ------------------------------------------------------- sorting, selection
 
@@ -937,6 +997,8 @@ export function useMtp() {
         typeFilter,
         setTypeFilter,
         typeCounts,
+        openTransfer,
+        openPhoneFolder,
         transfers,
         goBack,
         goForward,

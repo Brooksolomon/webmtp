@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Play, Pause, X, ArrowUpDown } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, Play, Pause, X, ArrowUpDown, ExternalLink, Smartphone } from 'lucide-react';
 import { clsx } from 'clsx';
 import { motion, AnimatePresence } from 'motion/react';
 import { FileTransfer } from '@/hooks/use-mtp';
@@ -10,6 +10,10 @@ interface TransferBubbleProps {
     onPause: (id: string) => void;
     onResume: (id: string) => void;
     onCancel: (id: string) => void;
+    /** Opens a finished download in a new tab. */
+    onOpen: (id: string) => void;
+    /** Browses to the phone folder a finished upload landed in. */
+    onShowOnPhone: (transfer: FileTransfer) => void;
 }
 
 const ACTIVE: FileTransfer['status'][] = ['downloading', 'pending', 'paused', 'uploading'];
@@ -27,13 +31,15 @@ function statusLine(t: FileTransfer): string {
             return `${formatBytes(t.loaded)} of ${formatBytes(t.total)}${t.speed ? ` · ${formatBytes(t.speed)}/s` : ''}`;
         case 'paused': return `Paused at ${formatBytes(t.loaded)} of ${formatBytes(t.total)}`;
         case 'pending': return `Waiting · ${formatBytes(t.total)}`;
-        case 'completed': return t.direction === 'upload' ? `Sent to phone · ${formatBytes(t.total)}` : `Saved to Mac · ${formatBytes(t.total)}`;
+        case 'completed':
+            if (t.direction === 'upload') return `Sent to phone · ${formatBytes(t.total)}`;
+            return t.savedIn ? `Saved in ${t.savedIn} · ${formatBytes(t.total)}` : `Saved to Mac · ${formatBytes(t.total)}`;
         case 'cancelled': return 'Cancelled';
         case 'error': return 'Failed';
     }
 }
 
-export function TransferBubble({ transfers, onPause, onResume, onCancel }: TransferBubbleProps) {
+export function TransferBubble({ transfers, onPause, onResume, onCancel, onOpen, onShowOnPhone }: TransferBubbleProps) {
     const [isOpen, setIsOpen] = useState(false);
     const activeTransfers = transfers.filter(t => ACTIVE.includes(t.status));
 
@@ -120,6 +126,31 @@ export function TransferBubble({ transfers, onPause, onResume, onCancel }: Trans
                                                     )}
                                                     style={{ width: `${percent(transfer)}%` }}
                                                 />
+                                            </div>
+                                        )}
+                                        {transfer.status === 'completed' && (transfer.canOpen || transfer.phoneFolder) && (
+                                            <div className="ml-7 mt-2.5 flex gap-2">
+                                                {transfer.canOpen && (
+                                                    <button
+                                                        onClick={() => onOpen(transfer.id)}
+                                                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-horizon px-3 text-xs text-approach-dim transition-colors hover:border-disk-bright hover:text-disk-bright"
+                                                        aria-label={`Open ${transfer.filename}`}
+                                                    >
+                                                        <ExternalLink className="size-3" /> Open
+                                                    </button>
+                                                )}
+                                                {transfer.phoneFolder && (
+                                                    <button
+                                                        onClick={() => {
+                                                            onShowOnPhone(transfer);
+                                                            setIsOpen(false);
+                                                        }}
+                                                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-horizon px-3 text-xs text-approach-dim transition-colors hover:border-recession-soft hover:text-recession-soft"
+                                                        aria-label={`Show ${transfer.filename} on the phone`}
+                                                    >
+                                                        <Smartphone className="size-3" /> Show on phone
+                                                    </button>
+                                                )}
                                             </div>
                                         )}
                                         {transfer.error && (

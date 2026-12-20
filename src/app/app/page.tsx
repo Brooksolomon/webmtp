@@ -229,7 +229,7 @@ export default function Home() {
     isDeviceHeldByPausedUpload, viewMode, setViewMode, selectedFiles, toggleFileSelection, setSelection,
     clearSelection, selectAll, deleteFiles, renameFile, moveFiles, createNewFolder, downloadMultiple,
     storages, currentStorageId, selectStorage, refresh,
-    typeFilter, setTypeFilter, typeCounts,
+    typeFilter, setTypeFilter, typeCounts, openTransfer, openPhoneFolder,
   } = useMtp();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -853,7 +853,16 @@ export default function Home() {
         />
       )}
 
-      <TransferBubble transfers={transfers} onPause={pauseTransfer} onResume={resumeTransfer} onCancel={cancelTransfer} />
+      <TransferBubble
+        transfers={transfers}
+        onPause={pauseTransfer}
+        onResume={resumeTransfer}
+        onCancel={cancelTransfer}
+        onOpen={(id) => void openTransfer(id)}
+        onShowOnPhone={(transfer) => {
+          if (transfer.phoneFolder) openPhoneFolder(transfer.phoneFolder.storageId, transfer.phoneFolder.path);
+        }}
+      />
 
       {renameTarget && (
         <NameDialog
