@@ -113,4 +113,25 @@ export class MtpReader {
         const count = this.u32();
         return Array.from({ length: count }, () => this.u32());
     }
+
+    /**
+     * Reads one value of the given MTP data type code. Numbers up to 64 bits come back as
+     * numbers, strings as strings; 128-bit values and arrays are skipped and return null.
+     */
+    value(dataType: number): number | string | null {
+        switch (dataType) {
+            case 0x0001: case 0x0002: return this.u8();
+            case 0x0003: case 0x0004: return this.u16();
+            case 0x0005: case 0x0006: return this.u32();
+            case 0x0007: case 0x0008: return this.u64();
+            case 0x0009: case 0x000A: this.offset += 16; return null;
+            case 0xFFFF: return this.string();
+        }
+        if (dataType >= 0x4001 && dataType <= 0x400A) {
+            const elementSize = [1, 1, 2, 2, 4, 4, 8, 8, 16, 16][dataType - 0x4001];
+            this.offset += this.u32() * elementSize;
+            return null;
+        }
+        throw new Error(`Unknown MTP data type 0x${dataType.toString(16)}`);
+    }
 }

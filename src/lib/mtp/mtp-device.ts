@@ -20,6 +20,7 @@ import {
     MtpResponseCode,
 } from './constants';
 import { TransferControl, abortError, throwIfAborted } from './transfer-control';
+import { getFileKind } from '@/utils/file-kind';
 
 export interface MtpObjectInfo {
     storageId: number;
@@ -93,11 +94,17 @@ interface TransactionResult {
     data: Bytes | null;
 }
 
-// Transfer files in 4 MB chunks: large enough to keep round trips low, small enough
-// for responsive progress, pause and cancel. Must stay a multiple of the USB packet size.
-const CHUNK_SIZE = 4 * 1024 * 1024;
+// Transfer files in 16 MB chunks. Each chunk is a separate MTP transaction, and on a
+// Samsung over USB 2 going from 4 MB to 16 MB lifted downloads from ~31 to ~36 MB/s while
+// pause and cancel still answer within half a second. Must stay a multiple of the USB
+// packet size, and below Chrome's 32 MB cap on a single USB transfer.
+const CHUNK_SIZE = 16 * 1024 * 1024;
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** Read size and quiet period used to clear stale data off the IN pipe when a session opens. */
+const DRAIN_READ_SIZE = 4 * 1024 * 1024;
+const DRAIN_IDLE_MS = 250;
 
 function concatBytes(a: Bytes, b: Bytes): Bytes {
     const out = new Uint8Array(a.byteLength + b.byteLength);
@@ -296,9 +303,32 @@ export class MtpDevice {
 
     // ------------------------------------------------------------------ session
 
+    /**
+     * Discards data still queued on the IN pipe, e.g. the rest of a file whose transfer
+     * was interrupted by a page reload. Without this the next command reads that stale
+     * data as its reply and the connection hangs.
+     */
+    private async drainInPipe(): Promise<void> {
+        let discarded = 0;
+        for (let i = 0; i < 400; i++) {
+            const read = this.orphanRead ?? usbManager.transferIn(usbManager.alignIn(DRAIN_READ_SIZE));
+            this.orphanRead = null;
+            read.catch(() => { });
+            const chunk = await Promise.race([read, sleep(DRAIN_IDLE_MS).then(() => null)]);
+            if (!chunk) {
+                // The pipe is quiet. This read stays queued and will hold the next real reply.
+                this.orphanRead = read;
+                break;
+            }
+            discarded += chunk.byteLength;
+        }
+        if (discarded > 0) console.info(`Discarded ${discarded} stale bytes left over from an earlier transfer`);
+    }
+
     async openSession(): Promise<void> {
         this.pending = null;
         this.orphanRead = null;
+        await this.drainInPipe();
 
         // GetDeviceInfo is valid outside a session; it tells us which operations exist.
         try {
@@ -409,6 +439,80 @@ export class MtpDevice {
         return new MtpReader(data).u64();
     }
 
+    /**
+     * Reads one property of every direct child of a folder in a single transaction
+     * (GetObjectPropList, depth 1). Returns values by object handle.
+     */
+    private async getChildProperty(parentHandle: number, property: MtpObjectProperty): Promise<Map<number, number | string>> {
+        // Handle 0 with depth 1 means "the root folder"; 0xFFFFFFFF would mean the whole device.
+        const handle = parentHandle === MTP_ROOT_HANDLE ? 0 : parentHandle;
+        const reader = new MtpReader(await this.runForData(MtpOperationCode.GetObjectPropList, [handle, 0, property, 0, 1]));
+        const values = new Map<number, number | string>();
+        const count = reader.u32();
+        for (let i = 0; i < count; i++) {
+            const objectHandle = reader.u32();
+            const code = reader.u16();
+            const value = reader.value(reader.u16());
+            if (code === property && value !== null) values.set(objectHandle, value);
+        }
+        return values;
+    }
+
+    /**
+     * Fetches the basic details of all `handles` (children of `parentHandle`) with a few
+     * GetObjectPropList requests instead of one GetObjectInfo per object. Objects the
+     * device left out are missing from the result, so the caller can fetch them one by one.
+     */
+    private async describeChildren(storageId: number, parentHandle: number, handles: number[]): Promise<Map<number, MtpObjectInfo>> {
+        const [storages, formats, sizes, names, dates] = [
+            await this.getChildProperty(parentHandle, MtpObjectProperty.StorageID),
+            await this.getChildProperty(parentHandle, MtpObjectProperty.ObjectFormat),
+            await this.getChildProperty(parentHandle, MtpObjectProperty.ObjectSize),
+            await this.getChildProperty(parentHandle, MtpObjectProperty.ObjectFileName),
+            await this.getChildProperty(parentHandle, MtpObjectProperty.DateModified),
+        ];
+
+        const described = new Map<number, MtpObjectInfo>();
+        for (const handle of handles) {
+            const format = formats.get(handle);
+            const filename = names.get(handle);
+            // The root of every storage answers together, so keep only this storage's items.
+            const objectStorage = storages.get(handle) ?? storageId;
+            if (typeof format !== 'number' || typeof filename !== 'string' || objectStorage !== storageId) continue;
+
+            const isFolder = format === MtpObjectFormat.Association;
+            const kind = getFileKind({ format, filename });
+            const hasPicture = kind === 'image' || kind === 'video';
+            const date = dates.get(handle);
+            const size = sizes.get(handle);
+            described.set(handle, {
+                storageId,
+                format,
+                protectionStatus: 0,
+                compressedSize: typeof size === 'number' ? size : 0,
+                thumbFormat: 0,
+                // Unknown without GetObjectInfo: let photos and videos try for a thumbnail,
+                // which fails quietly when there is none.
+                thumbCompressedSize: hasPicture ? 1 : 0,
+                thumbPixWidth: 0,
+                thumbPixHeight: 0,
+                imagePixWidth: 0,
+                imagePixHeight: 0,
+                imageBitDepth: 0,
+                parentHandle: parentHandle === MTP_ROOT_HANDLE ? 0 : parentHandle,
+                associationType: isFolder ? MtpAssociationType.GenericFolder : MtpAssociationType.Undefined,
+                associationDesc: 0,
+                sequenceNumber: 0,
+                filename,
+                dateCreated: '', // not requested; the details view hides an empty date
+                dateModified: typeof date === 'string' ? date : '',
+                keywords: '',
+                handle,
+            });
+        }
+        return described;
+    }
+
     /** Lists the children of a folder. Items that vanish while listing are skipped. */
     async listObjects(
         storageId: number,
@@ -416,16 +520,37 @@ export class MtpDevice {
         options: { onProgress?: (done: number, total: number) => void; isStale?: () => boolean } = {},
     ): Promise<MtpObjectInfo[]> {
         const handles = await this.getObjectHandles(storageId, parentHandle);
-        const objects: MtpObjectInfo[] = [];
-        for (let i = 0; i < handles.length; i++) {
-            if (options.isStale?.()) break;
+
+        // Fast path: a handful of requests for the whole folder.
+        let described = new Map<number, MtpObjectInfo>();
+        if (handles.length > 1 && this.supports(MtpOperationCode.GetObjectPropList)) {
             try {
-                objects.push(await this.getObjectInfo(handles[i]));
+                described = await this.describeChildren(storageId, parentHandle, handles);
+            } catch (err) {
+                // A device refusal means no fast path here; transport errors are real failures.
+                if (!(err instanceof MtpError)) throw err;
+                console.warn('GetObjectPropList unavailable, listing one object at a time:', err.message);
+            }
+        }
+
+        // Anything the fast path did not cover is read one object at a time.
+        const objects: MtpObjectInfo[] = [];
+        let done = described.size;
+        for (const handle of handles) {
+            if (options.isStale?.()) break;
+            const known = described.get(handle);
+            if (known) {
+                objects.push(known);
+                continue;
+            }
+            try {
+                objects.push(await this.getObjectInfo(handle));
             } catch (err) {
                 if (!(err instanceof MtpError)) throw err;
-                console.warn(`Skipping object ${handles[i]}:`, err.message);
+                console.warn(`Skipping object ${handle}:`, err.message);
             }
-            if ((i + 1) % 25 === 0 || i === handles.length - 1) options.onProgress?.(i + 1, handles.length);
+            done++;
+            if (done % 25 === 0 || done === handles.length) options.onProgress?.(done, handles.length);
         }
         return objects;
     }

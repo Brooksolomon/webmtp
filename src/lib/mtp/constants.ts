@@ -113,8 +113,12 @@ export enum MtpObjectFormat {
 }
 
 export enum MtpObjectProperty {
+    StorageID = 0xDC01,
+    ObjectFormat = 0xDC02,
     ObjectSize = 0xDC04,
     ObjectFileName = 0xDC07,
+    DateModified = 0xDC09,
+    ParentObject = 0xDC0B,
 }
 
 export enum MtpAssociationType {
