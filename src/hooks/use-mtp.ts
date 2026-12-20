@@ -4,6 +4,7 @@ import { DeviceBusyError, NoMtpInterfaceError, UsbManager, usbManager, type Byte
 import { MTP_ROOT_HANDLE, MtpObjectFormat } from '@/lib/mtp/constants';
 import { TransferControl, TransferController, errorMessage, isAbortError } from '@/lib/mtp/transfer-control';
 import { UploadEntry, entriesFromFileList } from '@/utils/drop';
+import { getFileKind, type FileKind, type TypeFilter } from '@/utils/file-kind';
 
 export interface FileTransfer {
     id: string;
@@ -143,6 +144,7 @@ export function useMtp() {
     const [sortBy, setSortBy] = useState<'name' | 'date' | 'size'>('name');
     const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
     const [viewMode, setViewMode] = useState<'list' | 'grid'>('grid');
+    const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
     const [transfers, setTransfers] = useState<FileTransfer[]>([]);
     const [selectedFiles, setSelectedFiles] = useState<Set<number>>(new Set());
     const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null);
@@ -478,6 +480,8 @@ export function useMtp() {
 
     const openPath = useCallback((stack: PathEntry[]) => {
         clearSelection();
+        // A filter picked in one folder must not silently hide files in the next.
+        setTypeFilter('all');
         const { storageId } = locationRef.current;
         if (storageId === null) return;
         void loadFiles(storageId, stack.at(-1)?.handle ?? MTP_ROOT_HANDLE);
@@ -526,6 +530,7 @@ export function useMtp() {
         setCurrentStorageId(storageId);
         setNav(INITIAL_NAV);
         clearSelection();
+        setTypeFilter('all');
         void loadFiles(storageId, MTP_ROOT_HANDLE);
     }, [clearSelection, loadFiles]);
 
@@ -769,10 +774,21 @@ export function useMtp() {
 
     // ------------------------------------------------------- sorting, selection
 
-    const filteredFiles = useMemo(() => {
+    // Files matching the search, then how many of each type they hold.
+    const searchedFiles = useMemo(() => {
         const query = searchQuery.toLowerCase();
-        return files
-            .filter(f => f.filename.toLowerCase().includes(query))
+        return files.filter(f => f.filename.toLowerCase().includes(query));
+    }, [files, searchQuery]);
+
+    const typeCounts = useMemo(() => {
+        const counts: Record<FileKind, number> = { folder: 0, image: 0, video: 0, audio: 0, document: 0, other: 0 };
+        for (const file of searchedFiles) counts[getFileKind(file)]++;
+        return counts;
+    }, [searchedFiles]);
+
+    const filteredFiles = useMemo(() => {
+        return searchedFiles
+            .filter(f => typeFilter === 'all' || getFileKind(f) === typeFilter)
             .sort((a, b) => {
                 const aIsFolder = isFolder(a);
                 const bIsFolder = isFolder(b);
@@ -792,7 +808,7 @@ export function useMtp() {
                 }
                 return sortOrder === 'asc' ? comparison : -comparison;
             });
-    }, [files, searchQuery, sortBy, sortOrder]);
+    }, [searchedFiles, typeFilter, sortBy, sortOrder]);
 
     const toggleFileSelection = useCallback((handle: number, index: number, event?: React.MouseEvent) => {
         if (event?.shiftKey && lastSelectedIndex !== null) {
@@ -918,6 +934,9 @@ export function useMtp() {
         setSortOrder,
         viewMode,
         setViewMode,
+        typeFilter,
+        setTypeFilter,
+        typeCounts,
         transfers,
         goBack,
         goForward,

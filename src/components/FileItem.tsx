@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import { MtpObjectInfo } from '@/lib/mtp/mtp-device';
-import { MtpObjectFormat } from '@/lib/mtp/constants';
+import { getFileKind } from '@/utils/file-kind';
 import { formatBytes, formatMtpDateShort } from '@/utils/format';
 
 interface FileItemProps {
@@ -31,22 +31,8 @@ interface FileItemProps {
     isDragOver: boolean;
 }
 
-const IMAGE_FORMATS = new Set<number>([MtpObjectFormat.EXIF_JPEG, MtpObjectFormat.PNG, MtpObjectFormat.BMP, MtpObjectFormat.GIF]);
-const VIDEO_FORMATS = new Set<number>([MtpObjectFormat.MPEG, MtpObjectFormat.AVI, MtpObjectFormat.WMV, MtpObjectFormat.MP4]);
-const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'bmp', 'gif', 'webp', 'heic']);
-const VIDEO_EXTENSIONS = new Set(['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', '3gp']);
-
-type FileKind = 'folder' | 'image' | 'video' | 'file';
-
-function getFileKind(file: MtpObjectInfo): FileKind {
-    if (file.format === MtpObjectFormat.Association) return 'folder';
-    const ext = file.filename.split('.').pop()?.toLowerCase() ?? '';
-    if (IMAGE_FORMATS.has(file.format) || IMAGE_EXTENSIONS.has(ext)) return 'image';
-    if (VIDEO_FORMATS.has(file.format) || VIDEO_EXTENSIONS.has(ext)) return 'video';
-    return 'file';
-}
-
-function extensionOf(name: string): string {
+/** Short uppercase extension shown on generic file icons, e.g. "PDF". */
+function extensionLabel(name: string): string {
     const dot = name.lastIndexOf('.');
     return dot > 0 && dot > name.length - 7 ? name.slice(dot + 1).toUpperCase() : '';
 }
@@ -121,7 +107,7 @@ export const FileItem = memo(function FileItem({
     const dropRing = isDragOver && 'outline outline-1 outline-dashed outline-ring outline-offset-2';
 
     if (isGrid) {
-        const ext = extensionOf(file.filename);
+        const ext = extensionLabel(file.filename);
         return (
             <button
                 ref={elRef}

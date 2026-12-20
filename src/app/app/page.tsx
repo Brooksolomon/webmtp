@@ -38,6 +38,7 @@ import { TransferBubble } from '@/components/TransferBubble';
 import { TransferScene } from '@/components/orbit/TransferScene';
 import { formatBytes, formatMtpDate } from '@/utils/format';
 import { entriesFromDrop } from '@/utils/drop';
+import { TYPE_FILTERS } from '@/utils/file-kind';
 
 const isFolder = (file: MtpObjectInfo) => file.format === MtpObjectFormat.Association;
 
@@ -228,6 +229,7 @@ export default function Home() {
     isDeviceHeldByPausedUpload, viewMode, setViewMode, selectedFiles, toggleFileSelection, setSelection,
     clearSelection, selectAll, deleteFiles, renameFile, moveFiles, createNewFolder, downloadMultiple,
     storages, currentStorageId, selectStorage, refresh,
+    typeFilter, setTypeFilter, typeCounts,
   } = useMtp();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -694,9 +696,52 @@ export default function Home() {
               {loadProgress && loadProgress.total > 25 ? `Reading ${loadProgress.done} of ${loadProgress.total} items` : 'Reading folder'}
             </p>
           </div>
-        ) : files.length === 0 ? (
+        ) : (
+          <>
+          {(() => {
+            const total = Object.values(typeCounts).reduce((a, b) => a + b, 0);
+            const shown = TYPE_FILTERS.filter(f => f.value === 'all' || f.value === typeFilter || typeCounts[f.value] > 0);
+            // A filter only helps when the folder holds more than one kind of thing.
+            if (shown.length <= 2 && typeFilter === 'all') return null;
+            return (
+              <div className="mb-5 flex flex-wrap items-center gap-2" role="group" aria-label="Show only">
+                {shown.map(({ value, label }) => {
+                  const count = value === 'all' ? total : typeCounts[value];
+                  const active = typeFilter === value;
+                  return (
+                    <button
+                      key={value}
+                      onClick={() => {
+                        setTypeFilter(value);
+                        clearSelection();
+                      }}
+                      aria-pressed={active}
+                      className={clsx(
+                        'inline-flex h-8 items-center gap-2 rounded-full border px-3.5 text-[0.8125rem] transition-colors',
+                        active
+                          ? 'border-ring/60 bg-ring/10 text-ring'
+                          : 'border-horizon text-approach-dim hover:border-approach-faint hover:text-approach',
+                      )}
+                    >
+                      {label}
+                      <span className={clsx('font-mono text-[0.6875rem]', active ? 'text-ring/80' : 'text-approach-faint')}>{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
+          {files.length === 0 ? (
           <div className="mx-auto flex max-w-sm flex-col items-center py-28 text-center">
-            {searchQuery ? (
+            {typeFilter !== 'all' ? (
+              <>
+                <Search className="size-8 text-approach-faint" strokeWidth={1.25} />
+                <p className="mt-5 font-display text-2xl font-light">
+                  No {TYPE_FILTERS.find(f => f.value === typeFilter)?.label.toLowerCase()} {searchQuery ? `matching “${searchQuery}”` : 'in this folder'}
+                </p>
+                <button onClick={() => setTypeFilter('all')} className={clsx(toolButton, 'mt-6')}>Show everything</button>
+              </>
+            ) : searchQuery ? (
               <>
                 <Search className="size-8 text-approach-faint" strokeWidth={1.25} />
                 <p className="mt-5 font-display text-2xl font-light">Nothing matches “{searchQuery}”</p>
@@ -778,6 +823,8 @@ export default function Home() {
             <p className="mt-10 text-center font-mono text-[0.6875rem] text-approach-faint">
               {files.length} {files.length === 1 ? 'item' : 'items'}
             </p>
+          </>
+          )}
           </>
         )}
 
