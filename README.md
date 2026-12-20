@@ -1,69 +1,110 @@
-# **WebMTP — Browser-Based Android File Transfer for macOS**
+<div align="center">
 
-A modern, web-powered MTP (Media Transfer Protocol) client built with **Next.js** and **WebUSB**.  
-Transfer files between your Android device and your computer **directly in the browser**—no installation, no background apps, and no clunky Android File Transfer.
+<img src="public/logo.png" alt="" width="72" />
 
----
+# WebMTP
 
-## ✨ Features
+**Android file transfer in your browser. Plug in, connect, done — nothing to install.**
 
-- 🚀 **Zero Installation**  
-  Runs entirely in the browser—no apps, system extensions, or drivers required.
+[**Open WebMTP →**](https://webmtp.ethiodeploy.app)
 
-- 🍏 **Built for macOS**  
-  A smooth, reliable replacement for the traditional Android File Transfer app on Mac.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Next.js 16](https://img.shields.io/badge/Next.js-16-black)
+![WebUSB](https://img.shields.io/badge/WebUSB-Chrome%20%C2%B7%20Edge%20%C2%B7%20Opera-orange)
 
-- 📱 **Universal Android Support**  
-  Works with any Android device that supports **MTP (File Transfer mode)**.
+<img src="docs/screenshot.png" alt="The WebMTP landing page: a phone and a Mac window joined by a USB cable" width="860" />
 
-- 📂 **Full File Browser**  
-  Explore folders, inspect metadata, and manage device storage easily.
+</div>
 
-- ⬆️⬇️ **Fast File Transfer**  
-  Upload and download files between your Android device and computer instantly.
+WebMTP is an open-source replacement for Google's discontinued *Android File Transfer* app on macOS. It speaks **MTP** (Media Transfer Protocol) to your phone directly from the browser over **WebUSB**, so files move between your Android phone and your computer without a desktop app, driver or account.
 
-- 🎨 **Sleek Modern UI**  
-  Dark-mode optimized interface designed to feel native on both macOS and Windows.
+## Features
 
----
+- **Zero install** — a web page, not an app or driver.
+- **Guided connection** — walks you through unlocking the phone and choosing *File transfer*, then opens your files by itself.
+- **Full file browser** — folders, breadcrumbs, back/forward, search, sort, grid and list views, photo and video thumbnails, and a filter by type (photos, videos, audio, documents).
+- **Transfers both ways** — drag files or whole folders onto the window to send them to the phone; download single files or bulk-download selections with their folder structure.
+- **Transfer control** — pause, resume and cancel; live speed; open finished downloads, or jump to where an upload landed on the phone.
+- **File management** — new folder, rename, move (drag onto a folder), delete with confirmation.
+- **Large files and libraries** — files over 4 GB, SD cards and other storages, and folders with thousands of photos.
+- **Private by design** — files go straight between the phone and your computer. Nothing is uploaded anywhere.
 
-## 🔧 Requirements
+## Using WebMTP
 
-- **Supported Browsers:**  
-  Google Chrome, Microsoft Edge, Opera (browsers with **WebUSB** support)
+1. Open **[webmtp.ethiodeploy.app](https://webmtp.ethiodeploy.app)** in Chrome, Edge or Opera on your computer.
+2. Plug your phone in with a USB cable that carries data, and unlock it.
+3. Press **Connect phone** and choose your phone in the browser's list.
+4. On the phone, tap the USB notification and choose **File transfer**. Your files open automatically.
 
-- **Operating Systems:**  
-  macOS (Intel & Apple Silicon)
+### Browser and OS support
 
-- **USB Cable:**  
-  USB-C ↔ USB-C, USB-A ↔ USB-C, or adapters
+| | Status |
+|---|---|
+| Chrome, Edge, Opera (desktop) | Supported |
+| Firefox, Safari | Not supported — no WebUSB |
+| macOS | Tested |
+| Linux, ChromeOS | Expected to work; not regularly tested |
+| Windows | Usually blocked: Windows' own MTP driver holds the phone |
 
----
+### Troubleshooting
 
-## 📱 Using WebMTP
+- **Phone not in the list?** Try another cable or USB port — many cables only charge. Keep the phone unlocked.
+- **"Another app is using your phone"** — quit Android File Transfer, OpenMTP, Android Studio or other phone apps. If you use adb, run `adb kill-server`. If WebMTP is open in another tab, use **Use phone here**.
+- **Samsung** phones may ask *"Allow access to phone data?"* — tap **Allow**.
+- **Slow transfers?** Many USB-C cables are USB 2 only (about 35 MB/s at best). A cable rated USB 3 / 5 Gbps, plugged straight into the computer, is much faster on phones that support it.
 
-1. Connect your Android device via USB.
-2. On your phone, tap the USB notification and choose **“File Transfer” (MTP)**.
-3. Open WebMTP in a supported browser.
-4. Click **“Connect Device”**.
-5. Select your device from the popup.
-6. Browse files and start transferring!
+## How it works
 
----
+The browser grants the page access to one USB device you pick. WebMTP claims the phone's MTP interface and talks the protocol itself:
 
-## 🧩 Tech Stack
+```
+src/
+├── lib/usb/usb-manager.ts   WebUSB transport: find and claim the MTP interface, bulk/control transfers
+├── lib/mtp/                 MTP protocol: containers, sessions, listing, partial reads, uploads, cancel
+├── hooks/use-mtp.ts         App state: connection phases, navigation, transfers, selection
+├── app/page.tsx             Landing page
+├── app/app/page.tsx         File browser
+└── components/              File items, transfer panel, animated scene
+```
 
-This project is built using:
+Notable details: folders are listed with `GetObjectPropList` (one request per property for the whole folder, falling back to `GetObjectInfo` per file), downloads stream in 16 MB `GetPartialObject`/`GetPartialObject64` chunks straight to disk via the File System Access API, and stale data left by an interrupted transfer is drained when a session opens.
 
-- **Next.js 15 (App Router)**
-- **TypeScript**
-- **Tailwind CSS**
-- **WebUSB API**
+## Development
 
----
-
-## 🚀 Development
+Requires **Node.js 22.18+** (see [`.nvmrc`](.nvmrc)) and a Chromium-based browser.
 
 ```bash
+git clone https://github.com/Brooksolomon/webmtp.git
+cd webmtp
 npm install
-npm run dev
+npm run dev        # http://localhost:3000
+```
+
+| Script | |
+|---|---|
+| `npm run dev` | Dev server |
+| `npm run build` / `npm start` | Production build and server |
+| `npm run lint` | ESLint |
+| `npm run typecheck` | TypeScript |
+
+WebUSB only works in a secure context: `https://` or `http://localhost`.
+
+**Optional environment variable**
+
+| Variable | Purpose |
+|---|---|
+| `NEXT_PUBLIC_GOOGLE_ANALYTICS_ID` | Enables Google Analytics page views. Leave unset for no analytics. |
+
+**Deploying** — it is a standard Next.js app: any Node host that runs `npm run build` and `npm start` works. The public instance runs on [EthioDeploy](https://ethiodeploy.com).
+
+## Privacy
+
+Files never leave your computer and phone: transfers run locally over USB, inside your browser. The hosted site at webmtp.ethiodeploy.app records anonymous page views with Google Analytics; no file names or file data are collected. Self-hosted builds have no analytics unless you set `NEXT_PUBLIC_GOOGLE_ANALYTICS_ID`.
+
+## Contributing
+
+Bug reports, device compatibility notes and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE) © WebMTP contributors

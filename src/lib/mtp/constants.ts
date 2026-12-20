@@ -41,6 +41,8 @@ export enum MtpOperationCode {
     GetObjectPropValue = 0x9803,
     SetObjectPropValue = 0x9804,
     GetObjectPropList = 0x9805,
+    // Android extension: GetPartialObject with a 64-bit offset.
+    GetPartialObject64 = 0x95C1,
 }
 
 export enum MtpResponseCode {
@@ -109,3 +111,23 @@ export enum MtpObjectFormat {
     WMV = 0xB981,
     MP4 = 0xB982,
 }
+
+export enum MtpObjectProperty {
+    StorageID = 0xDC01,
+    ObjectFormat = 0xDC02,
+    ObjectSize = 0xDC04,
+    ObjectFileName = 0xDC07,
+    DateModified = 0xDC09,
+    ParentObject = 0xDC0B,
+}
+
+export enum MtpAssociationType {
+    Undefined = 0x0000,
+    GenericFolder = 0x0001,
+}
+
+/** Parent handle that addresses the root of a storage. */
+export const MTP_ROOT_HANDLE = 0xFFFFFFFF;
+
+/** Largest value of a 32-bit field; MTP uses it for "size unknown or over 4 GB". */
+export const MTP_U32_MAX = 0xFFFFFFFF;

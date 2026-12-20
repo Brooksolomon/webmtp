@@ -8,10 +8,9 @@ import {
     Download
 } from 'lucide-react';
 import { clsx } from 'clsx';
-import { motion } from 'framer-motion';
 import { MtpObjectInfo } from '@/lib/mtp/mtp-device';
-import { MtpObjectFormat } from '@/lib/mtp/constants';
-import { formatBytes } from '@/utils/format';
+import { getFileKind } from '@/utils/file-kind';
+import { formatBytes, formatMtpDateShort } from '@/utils/format';
 
 interface FileItemProps {
     file: MtpObjectInfo;
@@ -25,11 +24,17 @@ interface FileItemProps {
     onSelect: (handle: number, index: number, event?: React.MouseEvent) => void;
     onShowDetails: (file: MtpObjectInfo) => void;
     onContextMenu: (e: React.MouseEvent, file: MtpObjectInfo) => void;
-    onFileDragStart: () => void;
+    onFileDragStart: (e: React.DragEvent) => void;
     onDragOver: (e: React.DragEvent) => void;
     onDragLeave: () => void;
     onDrop: (e: React.DragEvent) => void;
     isDragOver: boolean;
+}
+
+/** Short uppercase extension shown on generic file icons, e.g. "PDF". */
+function extensionLabel(name: string): string {
+    const dot = name.lastIndexOf('.');
+    return dot > 0 && dot > name.length - 7 ? name.slice(dot + 1).toUpperCase() : '';
 }
 
 export const FileItem = memo(function FileItem({
@@ -37,24 +42,15 @@ export const FileItem = memo(function FileItem({
     onShowDetails, onContextMenu, onFileDragStart, onDragOver, onDragLeave, onDrop, isDragOver
 }: FileItemProps) {
     const elRef = useRef<HTMLButtonElement>(null);
+    const kind = getFileKind(file);
+    const isFolder = kind === 'folder';
+    const isGrid = viewMode === 'grid';
+    const hasThumb = Boolean(thumbnailUrl) && (kind === 'image' || kind === 'video');
 
+    // Request the thumbnail only once the item scrolls into view.
     useEffect(() => {
-        if (!elRef.current) return;
-
-        const isFolder = file.format === MtpObjectFormat.Association;
-
-        const isImageFormat = file.format === MtpObjectFormat.EXIF_JPEG || file.format === MtpObjectFormat.PNG || file.format === MtpObjectFormat.BMP || file.format === MtpObjectFormat.GIF;
-        const isVideoFormat = file.format === MtpObjectFormat.MPEG || file.format === MtpObjectFormat.AVI || file.format === MtpObjectFormat.WMV || file.format === MtpObjectFormat.MP4;
-
-        const ext = file.filename.split('.').pop()?.toLowerCase();
-        const isImageExt = ['jpg', 'jpeg', 'png', 'bmp', 'gif', 'webp'].includes(ext || '');
-        const isVideoExt = ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', '3gp'].includes(ext || '');
-
-        const isImage = isImageFormat || isImageExt;
-        const isVideo = isVideoFormat || isVideoExt;
-
-        // Only load thumbnails for image/video files and if it's not a folder
-        if (isFolder || (!isImage && !isVideo)) return;
+        const el = elRef.current;
+        if (!el || (kind !== 'image' && kind !== 'video')) return;
 
         const observer = new IntersectionObserver((entries) => {
             if (entries[0].isIntersecting) {
@@ -62,23 +58,9 @@ export const FileItem = memo(function FileItem({
                 observer.disconnect();
             }
         });
-
-        observer.observe(elRef.current);
-
+        observer.observe(el);
         return () => observer.disconnect();
-    }, [file, loadThumbnail]);
-
-    const isFolder = file.format === MtpObjectFormat.Association;
-
-    const isImageFormat = file.format === MtpObjectFormat.EXIF_JPEG || file.format === MtpObjectFormat.PNG || file.format === MtpObjectFormat.BMP || file.format === MtpObjectFormat.GIF;
-    const isVideoFormat = file.format === MtpObjectFormat.MPEG || file.format === MtpObjectFormat.AVI || file.format === MtpObjectFormat.WMV || file.format === MtpObjectFormat.MP4;
-
-    const ext = file.filename.split('.').pop()?.toLowerCase();
-    const isImageExt = ['jpg', 'jpeg', 'png', 'bmp', 'gif', 'webp'].includes(ext || '');
-    const isVideoExt = ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', '3gp'].includes(ext || '');
-
-    const isImage = isImageFormat || isImageExt;
-    const isVideo = isVideoFormat || isVideoExt;
+    }, [file, kind, loadThumbnail]);
 
     const handleClick = (e: React.MouseEvent) => {
         if (e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -92,19 +74,44 @@ export const FileItem = memo(function FileItem({
 
     const handleContextMenu = (e: React.MouseEvent) => {
         e.preventDefault();
+        e.stopPropagation();
         onContextMenu(e, file);
     };
 
-    if (viewMode === 'grid') {
+    const handleDownload = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        onDownload(file);
+    };
+
+    const glyphSize = isGrid ? 'size-9' : 'size-[1.1rem]';
+    const glyph = isFolder ? (
+        <Folder className={clsx(glyphSize, 'fill-disk/25 text-disk-bright')} strokeWidth={1.25} />
+    ) : hasThumb ? (
+        // Thumbnails are blob URLs read from the device, so next/image does not apply.
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={thumbnailUrl} alt="" className="size-full object-cover" draggable={false} />
+    ) : kind === 'image' ? (
+        <ImageIcon className={clsx(glyphSize, 'text-approach-faint')} strokeWidth={1.25} />
+    ) : kind === 'video' ? (
+        <Film className={clsx(glyphSize, 'text-approach-faint')} strokeWidth={1.25} />
+    ) : (
+        <FileIcon className={clsx(glyphSize, 'text-approach-faint')} strokeWidth={1.25} />
+    );
+
+    const selectedMark = isSelected && (
+        <span className="absolute left-2 top-2 z-10 grid size-5 place-items-center rounded-full bg-ring text-void">
+            <Check className="size-3" strokeWidth={3} />
+        </span>
+    );
+
+    const dropRing = isDragOver && 'outline outline-1 outline-dashed outline-ring outline-offset-2';
+
+    if (isGrid) {
+        const ext = extensionLabel(file.filename);
         return (
-            <motion.button
-                layout
-                initial={{ opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.9 }}
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.98 }}
+            <button
                 ref={elRef}
+                data-handle={file.handle}
                 onClick={handleClick}
                 onContextMenu={handleContextMenu}
                 draggable
@@ -112,75 +119,50 @@ export const FileItem = memo(function FileItem({
                 onDragOver={onDragOver}
                 onDragLeave={onDragLeave}
                 onDrop={onDrop}
-                className={clsx(
-                    "group flex flex-col items-center gap-3 p-4 rounded-2xl transition-colors text-center border relative overflow-hidden aspect-square justify-center",
-                    isSelected
-                        ? "bg-blue-500/20 border-blue-500/50"
-                        : "border-transparent hover:border-white/10 hover:bg-white/5",
-                    isDragOver && "ring-2 ring-blue-500 bg-blue-500/10"
-                )}
+                className={clsx('group flex min-w-0 flex-col gap-2.5 rounded-xl p-1.5 text-left', dropRing)}
             >
-                <div className={clsx(
-                    "w-16 h-16 rounded-2xl flex items-center justify-center shrink-0 transition-colors overflow-hidden shadow-lg",
-                    isFolder
-                        ? "bg-yellow-500/10 text-yellow-500 group-hover:bg-yellow-500/20"
-                        : "bg-blue-500/10 text-blue-500 group-hover:bg-blue-500/20"
-                )}>
-                    {isSelected && (
-                        <div className="absolute top-2 left-2 w-5 h-5 bg-blue-500 rounded-full flex items-center justify-center z-10 shadow-md">
-                            <Check className="w-3 h-3 text-white" />
-                        </div>
+                <span
+                    className={clsx(
+                        'relative grid aspect-square w-full place-items-center overflow-hidden rounded-[10px] border transition-[border-color,background-color,box-shadow] duration-200',
+                        isSelected
+                            ? 'border-ring bg-ring/[0.07] shadow-[0_0_0_1px_var(--color-ring)]'
+                            : 'border-horizon/80 bg-void-raised group-hover:border-approach-faint/60',
                     )}
-                    {isFolder ? (
-                        <Folder className="w-8 h-8 fill-current" />
-                    ) : isImage ? (
-                        thumbnailUrl ? (
-                            <img src={thumbnailUrl} alt={file.filename} className="w-full h-full object-cover" />
-                        ) : (
-                            <ImageIcon className="w-8 h-8" />
-                        )
-                    ) : isVideo ? (
-                        thumbnailUrl ? (
-                            <img src={thumbnailUrl} alt={file.filename} className="w-full h-full object-cover" />
-                        ) : (
-                            <Film className="w-8 h-8" />
-                        )
-                    ) : (
-                        <FileIcon className="w-8 h-8" />
+                >
+                    {selectedMark}
+                    {glyph}
+                    {!isFolder && !hasThumb && ext && (
+                        <span className="absolute bottom-2 left-2.5 font-mono text-[0.6rem] tracking-wider text-approach-faint">{ext}</span>
                     )}
-                </div>
-                <div className="min-w-0 w-full">
-                    <p className="text-sm font-medium text-neutral-200 truncate group-hover:text-white transition-colors w-full">
-                        {file.filename}
-                    </p>
-                    <p className="text-xs text-neutral-500 truncate mt-0.5">
-                        {file.format === MtpObjectFormat.Association ? 'Folder' : formatBytes(file.compressedSize)}
-                    </p>
-                </div>
-                {file.format !== MtpObjectFormat.Association && (
-                    <motion.div
-                        initial={{ opacity: 0 }}
-                        whileHover={{ opacity: 1 }}
-                        onClick={(e) => {
-                            e.stopPropagation();
-                            onDownload(file);
-                        }}
-                        className="absolute top-2 right-2 p-2 rounded-lg bg-black/50 text-white hover:bg-black/70 backdrop-blur-sm"
-                    >
-                        <Download className="w-4 h-4" />
-                    </motion.div>
-                )}
-            </motion.button>
+                    {kind === 'video' && hasThumb && (
+                        <Film className="absolute bottom-2 left-2 size-3.5 text-approach drop-shadow" strokeWidth={2} />
+                    )}
+                    {!isFolder && (
+                        <span
+                            role="button"
+                            aria-label={`Download ${file.filename}`}
+                            title="Download to Mac"
+                            onClick={handleDownload}
+                            className="absolute right-2 top-2 grid size-7 place-items-center rounded-full bg-void/80 text-approach opacity-0 backdrop-blur-sm transition-opacity hover:text-disk-bright group-hover:opacity-100 group-focus-visible:opacity-100"
+                        >
+                            <Download className="size-3.5" />
+                        </span>
+                    )}
+                </span>
+                <span className="min-w-0 px-0.5">
+                    <span className="block truncate text-[0.8125rem] text-approach" title={file.filename}>{file.filename}</span>
+                    <span className="mt-0.5 block font-mono text-[0.6875rem] text-approach-faint">
+                        {isFolder ? 'Folder' : formatBytes(file.compressedSize)}
+                    </span>
+                </span>
+            </button>
         );
     }
 
     return (
-        <motion.button
-            layout
-            initial={{ opacity: 0, x: -10 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: -10 }}
+        <button
             ref={elRef}
+            data-handle={file.handle}
             onClick={handleClick}
             onContextMenu={handleContextMenu}
             draggable
@@ -189,61 +171,33 @@ export const FileItem = memo(function FileItem({
             onDragLeave={onDragLeave}
             onDrop={onDrop}
             className={clsx(
-                "group flex items-center gap-4 p-3 rounded-xl transition-colors text-left border w-full",
-                isSelected
-                    ? "bg-blue-500/20 border-blue-500/50"
-                    : "border-transparent hover:border-white/10 hover:bg-white/5",
-                isDragOver && "ring-2 ring-blue-500 bg-blue-500/10"
+                'group grid w-full grid-cols-[2.25rem_minmax(0,1fr)_6rem_7.5rem_2rem] items-center gap-4 rounded-lg px-3 py-1.5 text-left transition-colors max-md:grid-cols-[2.25rem_minmax(0,1fr)_5rem_2rem]',
+                isSelected ? 'bg-ring/[0.09] shadow-[inset_0_0_0_1px_var(--color-ring)]' : 'hover:bg-void-raised',
+                dropRing,
             )}
         >
-            <div className={clsx(
-                "w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors overflow-hidden relative",
-                isFolder
-                    ? "bg-yellow-500/10 text-yellow-500 group-hover:bg-yellow-500/20"
-                    : "bg-blue-500/10 text-blue-500 group-hover:bg-blue-500/20"
-            )}>
+            <span className="relative grid size-9 place-items-center overflow-hidden rounded-md border border-horizon/80 bg-void-raised">
+                {glyph}
                 {isSelected && (
-                    <div className="absolute top-0 left-0 w-4 h-4 bg-blue-500 rounded-full flex items-center justify-center z-10">
-                        <Check className="w-2.5 h-2.5 text-white" />
-                    </div>
+                    <span className="absolute inset-0 grid place-items-center bg-ring/90 text-void">
+                        <Check className="size-3.5" strokeWidth={3} />
+                    </span>
                 )}
-                {isFolder ? (
-                    <Folder className="w-5 h-5 fill-current" />
-                ) : isImage ? (
-                    thumbnailUrl ? (
-                        <img src={thumbnailUrl} alt={file.filename} className="w-full h-full object-cover" />
-                    ) : (
-                        <ImageIcon className="w-5 h-5" />
-                    )
-                ) : isVideo ? (
-                    thumbnailUrl ? (
-                        <img src={thumbnailUrl} alt={file.filename} className="w-full h-full object-cover" />
-                    ) : (
-                        <Film className="w-5 h-5" />
-                    )
-                ) : (
-                    <FileIcon className="w-5 h-5" />
-                )}
-            </div>
-            <div className="min-w-0 flex-1">
-                <p className="text-sm font-medium text-neutral-200 truncate group-hover:text-white transition-colors">
-                    {file.filename}
-                </p>
-                <p className="text-xs text-neutral-500 truncate mt-0.5">
-                    {file.format === MtpObjectFormat.Association ? 'Folder' : formatBytes(file.compressedSize)}
-                </p>
-            </div>
-            {file.format !== MtpObjectFormat.Association && (
-                <div
-                    onClick={(e) => {
-                        e.stopPropagation();
-                        onDownload(file);
-                    }}
-                    className="p-2 rounded-lg hover:bg-white/10 text-neutral-400 hover:text-white opacity-0 group-hover:opacity-100 transition-all"
+            </span>
+            <span className="truncate text-sm text-approach" title={file.filename}>{file.filename}</span>
+            <span className="text-right font-mono text-xs text-approach-faint">{isFolder ? '—' : formatBytes(file.compressedSize)}</span>
+            <span className="font-mono text-xs text-approach-faint max-md:hidden">{formatMtpDateShort(file.dateModified)}</span>
+            {!isFolder ? (
+                <span
+                    role="button"
+                    aria-label={`Download ${file.filename}`}
+                    title="Download to Mac"
+                    onClick={handleDownload}
+                    className="grid size-8 place-items-center rounded-full text-approach-faint opacity-0 transition-opacity hover:bg-horizon hover:text-disk-bright group-hover:opacity-100"
                 >
-                    <Download className="w-4 h-4" />
-                </div>
-            )}
-        </motion.button>
+                    <Download className="size-4" />
+                </span>
+            ) : <span />}
+        </button>
     );
 });

@@ -51,3 +51,13 @@ export function formatBytes(bytes: number, decimals = 2): string {
   
   return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
+
+/** Short form of an MTP date for dense lists, e.g. "3 Jan 2026". */
+export function formatMtpDateShort(mtpDate: string): string {
+  if (!mtpDate || mtpDate.length < 8) return '';
+  const year = Number(mtpDate.slice(0, 4));
+  const month = Number(mtpDate.slice(4, 6)) - 1;
+  const day = Number(mtpDate.slice(6, 8));
+  if (!year || month < 0 || !day) return '';
+  return new Date(year, month, day).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}

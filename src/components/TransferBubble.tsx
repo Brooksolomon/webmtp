@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Upload, Download, Play, Pause, X } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, Play, Pause, X, ArrowUpDown, ExternalLink, Smartphone } from 'lucide-react';
 import { clsx } from 'clsx';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion, AnimatePresence } from 'motion/react';
 import { FileTransfer } from '@/hooks/use-mtp';
 import { formatBytes } from '@/utils/format';
 
@@ -10,221 +10,189 @@ interface TransferBubbleProps {
     onPause: (id: string) => void;
     onResume: (id: string) => void;
     onCancel: (id: string) => void;
+    /** Opens a finished download in a new tab. */
+    onOpen: (id: string) => void;
+    /** Browses to the phone folder a finished upload landed in. */
+    onShowOnPhone: (transfer: FileTransfer) => void;
 }
 
-export function TransferBubble({ transfers, onPause, onResume, onCancel }: TransferBubbleProps) {
-    const [isOpen, setIsOpen] = useState(false);
-    const activeTransfers = transfers.filter(t => ['downloading', 'pending', 'paused', 'uploading'].includes(t.status));
-    const hasTransfers = transfers.length > 0;
+const ACTIVE: FileTransfer['status'][] = ['downloading', 'pending', 'paused', 'uploading'];
 
-    if (!hasTransfers) return null;
+const percent = (t: FileTransfer) => t.total > 0 ? Math.min(100, (t.loaded / t.total) * 100) : 0;
+
+/** Blue for files arriving on the Mac, ember for files leaving for the phone. */
+const directionColor = (t: FileTransfer) => t.direction === 'upload' ? 'text-recession-soft' : 'text-disk-bright';
+const directionBar = (t: FileTransfer) => t.direction === 'upload' ? 'bg-recession' : 'bg-disk-bright';
+
+function statusLine(t: FileTransfer): string {
+    switch (t.status) {
+        case 'downloading':
+        case 'uploading':
+            return `${formatBytes(t.loaded)} of ${formatBytes(t.total)}${t.speed ? ` · ${formatBytes(t.speed)}/s` : ''}`;
+        case 'paused': return `Paused at ${formatBytes(t.loaded)} of ${formatBytes(t.total)}`;
+        case 'pending': return `Waiting · ${formatBytes(t.total)}`;
+        case 'completed':
+            if (t.direction === 'upload') return `Sent to phone · ${formatBytes(t.total)}`;
+            return t.savedIn ? `Saved in ${t.savedIn} · ${formatBytes(t.total)}` : `Saved to Mac · ${formatBytes(t.total)}`;
+        case 'cancelled': return 'Cancelled';
+        case 'error': return 'Failed';
+    }
+}
+
+export function TransferBubble({ transfers, onPause, onResume, onCancel, onOpen, onShowOnPhone }: TransferBubbleProps) {
+    const [isOpen, setIsOpen] = useState(false);
+    const activeTransfers = transfers.filter(t => ACTIVE.includes(t.status));
+
+    if (transfers.length === 0) return null;
 
     const totalLoaded = activeTransfers.reduce((acc, t) => acc + t.loaded, 0);
     const totalSize = activeTransfers.reduce((acc, t) => acc + t.total, 0);
     const progress = totalSize > 0 ? (totalLoaded / totalSize) * 100 : 0;
     const isDownloading = activeTransfers.some(t => t.status === 'downloading');
     const isUploading = activeTransfers.some(t => t.status === 'uploading');
-    const isPaused = activeTransfers.some(t => t.status === 'paused') && !isDownloading && !isUploading;
+    const isRunning = isDownloading || isUploading;
+    const isPaused = activeTransfers.some(t => t.status === 'paused') && !isRunning;
 
-    // Calculate circle circumference for SVG
-    const radius = 24;
+    const radius = 26;
     const circumference = 2 * Math.PI * radius;
     const strokeDashoffset = circumference - (progress / 100) * circumference;
+    const ringColor = isPaused ? 'text-ring' : isUploading && !isDownloading ? 'text-recession' : 'text-disk-bright';
 
     return (
         <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end gap-4 pointer-events-none">
             <AnimatePresence>
                 {isOpen && (
                     <motion.div
-                        initial={{ opacity: 0, y: 20, scale: 0.95 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: 20, scale: 0.95 }}
-                        className="pointer-events-auto bg-black/80 border border-white/10 rounded-2xl shadow-2xl w-80 overflow-hidden backdrop-blur-md"
+                        initial={{ opacity: 0, y: 16, filter: 'blur(6px)' }}
+                        animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+                        exit={{ opacity: 0, y: 16, filter: 'blur(6px)' }}
+                        transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                        className="pointer-events-auto panel-orbit !bg-void-raised w-[22rem] overflow-hidden shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]"
+                        role="dialog"
+                        aria-label="Transfers"
                     >
-                        <div className="p-4 border-b border-white/10 flex items-center justify-between bg-white/5">
-                            <h3 className="font-medium text-white">Transfers</h3>
-                            <button onClick={() => setIsOpen(false)} className="text-white/50 hover:text-white transition-colors">
-                                <X className="w-4 h-4" />
-                            </button>
+                        <div className="flex items-center justify-between border-b border-horizon px-5 py-4">
+                            <h3 className="label-orbit text-approach">Transfers</h3>
+                            <div className="flex items-center gap-4">
+                                <span className="font-mono text-xs text-approach-faint">{activeTransfers.length} active</span>
+                                <button onClick={() => setIsOpen(false)} className="text-approach-faint hover:text-approach" aria-label="Close transfers">
+                                    <X className="size-4" />
+                                </button>
+                            </div>
                         </div>
-                        <div className="max-h-96 overflow-y-auto p-2 space-y-1 custom-scrollbar">
-                            {transfers.map((transfer) => (
-                                <motion.div
-                                    key={transfer.id}
-                                    layout
-                                    initial={{ opacity: 0, x: -20 }}
-                                    animate={{ opacity: 1, x: 0 }}
-                                    className="p-3 rounded-xl bg-white/5 border border-white/5 flex flex-col gap-3"
-                                >
-                                    <div className="flex items-start gap-3">
-                                        <div className="p-2 bg-white/10 rounded-lg">
-                                            {transfer.direction === 'upload' ? <Upload className="w-4 h-4 text-white/70" /> : <Download className="w-4 h-4 text-white/70" />}
-                                        </div>
-                                        <div className="flex-1 min-w-0">
-                                            <p className="text-sm font-medium text-white/90 truncate" title={transfer.filename}>
-                                                {transfer.filename}
-                                            </p>
-                                            <div className="flex items-center justify-between mt-1">
+                        <ul className="max-h-96 overflow-y-auto divide-y divide-horizon/60">
+                            {transfers.map((transfer) => {
+                                const active = ACTIVE.includes(transfer.status);
+                                const Arrow = transfer.direction === 'upload' ? ArrowUpRight : ArrowDownLeft;
+                                return (
+                                    <li key={transfer.id} className="px-5 py-3.5">
+                                        <div className="flex items-start gap-3">
+                                            <Arrow className={clsx('mt-0.5 size-4 shrink-0', directionColor(transfer))} strokeWidth={1.75} />
+                                            <div className="min-w-0 flex-1">
+                                                <p className="truncate text-sm text-approach" title={transfer.filename}>{transfer.filename}</p>
                                                 <p className={clsx(
-                                                    "text-xs",
-                                                    transfer.status === 'error' ? "text-red-400" :
-                                                        transfer.status === 'completed' ? "text-green-400" :
-                                                            transfer.status === 'cancelled' ? "text-orange-400" :
-                                                                "text-white/50"
+                                                    'mt-0.5 font-mono text-xs',
+                                                    transfer.status === 'error' ? 'text-recession-soft'
+                                                        : transfer.status === 'cancelled' ? 'text-approach-faint'
+                                                            : transfer.status === 'paused' ? 'text-ring'
+                                                                : 'text-approach-dim'
                                                 )}>
-                                                    {transfer.status === 'downloading' || transfer.status === 'uploading' ? (
-                                                        <span className="flex items-center gap-2">
-                                                            <span>{formatBytes(transfer.loaded)} / {formatBytes(transfer.total)}</span>
-                                                            {transfer.speed !== undefined && (
-                                                                <span className="text-white/40">
-                                                                    ({formatBytes(transfer.speed)}/s)
-                                                                </span>
-                                                            )}
-                                                        </span>
-                                                    ) : (
-                                                        transfer.status.charAt(0).toUpperCase() + transfer.status.slice(1)
-                                                    )}
+                                                    {statusLine(transfer)}
                                                 </p>
                                             </div>
-                                        </div>
-                                    </div>
-
-                                    {(transfer.status === 'downloading' || transfer.status === 'uploading' || transfer.status === 'paused' || transfer.status === 'pending') && (
-                                        <div className="flex items-center gap-2">
-                                            <div className="h-1.5 flex-1 bg-white/10 rounded-full overflow-hidden">
-                                                <motion.div
-                                                    className={clsx(
-                                                        "h-full rounded-full",
-                                                        transfer.status === 'paused' ? "bg-yellow-500" :
-                                                            transfer.status === 'pending' ? "bg-white/30" : "bg-blue-500"
+                                            {active && (
+                                                <div className="flex shrink-0 items-center gap-1">
+                                                    {transfer.status === 'paused' ? (
+                                                        <button onClick={() => onResume(transfer.id)} className="grid size-7 place-items-center rounded-full text-ring hover:bg-horizon" title="Resume" aria-label={`Resume ${transfer.filename}`}>
+                                                            <Play className="size-3.5" />
+                                                        </button>
+                                                    ) : transfer.status !== 'pending' && (
+                                                        <button onClick={() => onPause(transfer.id)} className="grid size-7 place-items-center rounded-full text-approach-dim hover:bg-horizon hover:text-approach" title="Pause" aria-label={`Pause ${transfer.filename}`}>
+                                                            <Pause className="size-3.5" />
+                                                        </button>
                                                     )}
-                                                    initial={{ width: 0 }}
-                                                    animate={{ width: `${(transfer.loaded / transfer.total) * 100}%` }}
-                                                    transition={{ type: "spring", stiffness: 50, damping: 15 }}
-                                                />
-                                            </div>
-                                            <div className="flex items-center gap-1">
-                                                {transfer.status === 'paused' ? (
-                                                    <button
-                                                        onClick={() => onResume(transfer.id)}
-                                                        className="p-1 hover:bg-white/10 rounded text-blue-400 transition-colors"
-                                                        title="Resume"
-                                                    >
-                                                        <Play className="w-3 h-3" />
+                                                    <button onClick={() => onCancel(transfer.id)} className="grid size-7 place-items-center rounded-full text-approach-dim hover:bg-horizon hover:text-recession-soft" title="Cancel" aria-label={`Cancel ${transfer.filename}`}>
+                                                        <X className="size-3.5" />
                                                     </button>
-                                                ) : transfer.status === 'pending' ? (
-                                                    <button
-                                                        onClick={() => onCancel(transfer.id)}
-                                                        className="p-1 hover:bg-white/10 rounded text-red-400 transition-colors"
-                                                        title="Cancel"
-                                                    >
-                                                        <X className="w-3 h-3" />
-                                                    </button>
-                                                ) : (
-                                                    <button
-                                                        onClick={() => onPause(transfer.id)}
-                                                        className="p-1 hover:bg-white/10 rounded text-yellow-400 transition-colors"
-                                                        title="Pause"
-                                                    >
-                                                        <Pause className="w-3 h-3" />
-                                                    </button>
-                                                )}
-                                                {(transfer.status === 'downloading' || transfer.status === 'uploading' || transfer.status === 'paused') && (
-                                                    <button
-                                                        onClick={() => onCancel(transfer.id)}
-                                                        className="p-1 hover:bg-white/10 rounded text-red-400 transition-colors"
-                                                        title="Cancel"
-                                                    >
-                                                        <X className="w-3 h-3" />
-                                                    </button>
-                                                )}
-                                            </div>
+                                                </div>
+                                            )}
                                         </div>
-                                    )}
-                                    {transfer.status === 'cancelled' && (
-                                        <div className="flex items-center gap-2">
-                                            <div className="h-1.5 flex-1 bg-white/10 rounded-full overflow-hidden">
+                                        {(active || transfer.status === 'cancelled') && (
+                                            <div className="ml-7 mt-2.5 h-px bg-horizon">
                                                 <div
-                                                    className="h-full rounded-full bg-orange-500/50"
-                                                    style={{ width: `${(transfer.loaded / transfer.total) * 100}%` }}
+                                                    className={clsx(
+                                                        'h-px transition-[width] duration-500 ease-out',
+                                                        transfer.status === 'paused' ? 'bg-ring' : transfer.status === 'cancelled' ? 'bg-approach-faint' : directionBar(transfer),
+                                                    )}
+                                                    style={{ width: `${percent(transfer)}%` }}
                                                 />
                                             </div>
-                                            <span className="text-xs text-orange-400">Cancelled</span>
-                                        </div>
-                                    )}
-                                    {transfer.error && (
-                                        <p className="text-xs text-red-400 bg-red-400/10 p-2 rounded-lg border border-red-400/20">
-                                            {transfer.error}
-                                        </p>
-                                    )}
-                                </motion.div>
-                            ))}
-                        </div>
+                                        )}
+                                        {transfer.status === 'completed' && (transfer.canOpen || transfer.phoneFolder) && (
+                                            <div className="ml-7 mt-2.5 flex gap-2">
+                                                {transfer.canOpen && (
+                                                    <button
+                                                        onClick={() => onOpen(transfer.id)}
+                                                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-horizon px-3 text-xs text-approach-dim transition-colors hover:border-disk-bright hover:text-disk-bright"
+                                                        aria-label={`Open ${transfer.filename}`}
+                                                    >
+                                                        <ExternalLink className="size-3" /> Open
+                                                    </button>
+                                                )}
+                                                {transfer.phoneFolder && (
+                                                    <button
+                                                        onClick={() => {
+                                                            onShowOnPhone(transfer);
+                                                            setIsOpen(false);
+                                                        }}
+                                                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-horizon px-3 text-xs text-approach-dim transition-colors hover:border-recession-soft hover:text-recession-soft"
+                                                        aria-label={`Show ${transfer.filename} on the phone`}
+                                                    >
+                                                        <Smartphone className="size-3" /> Show on phone
+                                                    </button>
+                                                )}
+                                            </div>
+                                        )}
+                                        {transfer.error && (
+                                            <p className="ml-7 mt-2 text-xs leading-relaxed text-recession-soft">{transfer.error}</p>
+                                        )}
+                                    </li>
+                                );
+                            })}
+                        </ul>
                     </motion.div>
                 )}
             </AnimatePresence>
 
-            <motion.button
-                layout
+            <button
                 onClick={() => setIsOpen(!isOpen)}
-                className="relative group pointer-events-auto"
-                whileHover={{ scale: 1.1 }}
-                whileTap={{ scale: 0.9 }}
+                aria-label={`Transfers${activeTransfers.length ? `, ${activeTransfers.length} active` : ''}`}
+                aria-expanded={isOpen}
+                className="group relative grid size-16 place-items-center pointer-events-auto"
             >
-                {/* Progress Circle */}
-                {(isDownloading || isUploading || isPaused) && (
-                    <svg className="w-16 h-16 transform -rotate-90 absolute -top-2 -left-2 pointer-events-none">
+                <svg className="absolute inset-0 size-16 -rotate-90" viewBox="0 0 64 64" aria-hidden="true">
+                    <circle cx="32" cy="32" r={radius} stroke="currentColor" strokeWidth="1.5" fill="none" className="text-horizon" />
+                    {(isRunning || isPaused) && (
                         <circle
-                            cx="32"
-                            cy="32"
-                            r={radius}
-                            stroke="currentColor"
-                            strokeWidth="3"
-                            fill="transparent"
-                            className="text-white/10"
-                        />
-                        <motion.circle
-                            cx="32"
-                            cy="32"
-                            r={radius}
-                            stroke="currentColor"
-                            strokeWidth="3"
-                            fill="transparent"
+                            cx="32" cy="32" r={radius}
+                            stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round"
                             strokeDasharray={circumference}
-                            initial={{ strokeDashoffset: circumference }}
-                            animate={{ strokeDashoffset }}
-                            transition={{ type: "spring", stiffness: 50, damping: 15 }}
-                            className={clsx(
-                                isPaused ? "text-yellow-500" : "text-blue-500"
-                            )}
-                            strokeLinecap="round"
+                            strokeDashoffset={strokeDashoffset}
+                            className={clsx(ringColor, 'transition-[stroke-dashoffset] duration-700 ease-out')}
                         />
-                    </svg>
+                    )}
+                </svg>
+                <span className="relative grid size-12 place-items-center rounded-full bg-void-raised text-approach shadow-[0_10px_30px_-10px_rgba(0,0,0,0.9)] transition-colors group-hover:bg-shadow">
+                    {isRunning || isPaused
+                        ? <span className="font-mono text-xs">{Math.round(progress)}%</span>
+                        : <ArrowUpDown className="size-4" strokeWidth={1.75} />}
+                </span>
+                {activeTransfers.length > 0 && (
+                    <span className="absolute -right-0.5 -top-0.5 grid h-5 min-w-5 place-items-center rounded-full bg-ring px-1 font-mono text-[0.65rem] font-medium text-void">
+                        {activeTransfers.length}
+                    </span>
                 )}
-
-                <div className={clsx(
-                    "w-12 h-12 rounded-full flex items-center justify-center shadow-lg transition-all relative z-10",
-                    isDownloading ? "bg-black text-blue-500 border border-white/10" :
-                        isPaused ? "bg-black text-yellow-500 border border-white/10" :
-                            "bg-blue-600 text-white hover:bg-blue-500"
-                )}>
-                    {isDownloading || isPaused ? (
-                        <span className="text-xs font-bold">{Math.round(progress)}%</span>
-                    ) : (
-                        <Download className="w-5 h-5" />
-                    )}
-
-                    {activeTransfers.length > 0 && (
-                        <motion.div
-                            initial={{ scale: 0 }}
-                            animate={{ scale: 1 }}
-                            className="absolute -top-1 -right-1 w-4 h-4 bg-red-500 rounded-full border-2 border-black flex items-center justify-center"
-                        >
-                            <span className="text-[10px] font-bold text-white">{activeTransfers.length}</span>
-                        </motion.div>
-                    )}
-                </div>
-            </motion.button>
+            </button>
         </div>
     );
 }
