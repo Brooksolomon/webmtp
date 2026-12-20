@@ -1,4 +1,4 @@
-# **WebMTP — Browser-Based Android File Transfer for macOS**
+# **WebMTP — Browser-Based Android File Transfer**
 
 A modern, web-powered MTP (Media Transfer Protocol) client built with **Next.js** and **WebUSB**.  
 Transfer files between your Android device and your computer **directly in the browser**—no installation, no background apps, and no clunky Android File Transfer.
@@ -55,15 +55,24 @@ Transfer files between your Android device and your computer **directly in the b
 
 This project is built using:
 
-- **Next.js 15 (App Router)**
+- **Next.js 16 (App Router, React Compiler)**
+- **React 19**
 - **TypeScript**
-- **Tailwind CSS**
+- **Tailwind CSS 4**
 - **WebUSB API**
 
 ---
 
 ## 🚀 Development
 
+Requires **Node.js 22.18+** (see `.nvmrc`).
+
 ```bash
 npm install
-npm run dev
+npm run dev        # start the dev server
+npm run lint       # ESLint
+npm run typecheck  # TypeScript
+npm run build      # production build
+```
+
+WebUSB only works on `https://` origins and on `http://localhost`.
