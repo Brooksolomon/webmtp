@@ -28,8 +28,9 @@ import {
   Unplug,
   RefreshCw,
   FolderUp,
+  Check,
 } from 'lucide-react';
-import { useMtp } from '@/hooks/use-mtp';
+import { useMtp, type ConnectionPhase } from '@/hooks/use-mtp';
 import { MtpObjectInfo } from '@/lib/mtp/mtp-device';
 import { MtpObjectFormat } from '@/lib/mtp/constants';
 import { FileItem } from '@/components/FileItem';
@@ -128,9 +129,99 @@ function NameDialog({ title, initialName, placeholder, confirmLabel, onSubmit, o
 
 interface Band { x0: number; y0: number; x1: number; y1: number }
 
+type StepState = 'done' | 'current' | 'upcoming';
+
+const CONNECT_STEPS: { title: string; hint: string }[] = [
+  { title: 'Plug in and unlock your phone', hint: 'Use a cable that carries data, not one made only for charging.' },
+  { title: 'Press Connect phone and pick it', hint: 'Chrome lists the phones it can see. Choose yours, then Connect.' },
+  { title: 'Choose File transfer on the phone', hint: 'Pull down the notifications, tap the USB one, then File transfer.' },
+];
+
+function stepStates(phase: ConnectionPhase): StepState[] {
+  if (phase === 'idle') return ['current', 'current', 'upcoming'];
+  if (phase === 'opening') return ['done', 'done', 'current'];
+  return ['done', 'done', 'current'];
+}
+
+/** The three steps to a connected phone, ticking off as the phone gets there. */
+function ConnectSteps({ phase }: { phase: ConnectionPhase }) {
+  const states = stepStates(phase);
+  return (
+    <ol className="mt-8 w-full space-y-1 text-left">
+      {CONNECT_STEPS.map((step, i) => {
+        const state = states[i];
+        return (
+          <li
+            key={step.title}
+            aria-current={state === 'current' && i === 2 ? 'step' : undefined}
+            className={clsx(
+              'flex gap-4 rounded-xl px-4 py-3 transition-colors duration-500',
+              state === 'current' && i === 2 && 'bg-ring/[0.06] ring-1 ring-ring/30',
+            )}
+          >
+            <span
+              className={clsx(
+                'mt-0.5 grid size-6 shrink-0 place-items-center rounded-full border font-mono text-[0.6875rem] transition-colors duration-500',
+                state === 'done' && 'border-ring bg-ring text-void',
+                state === 'current' && 'border-approach-dim text-approach',
+                state === 'upcoming' && 'border-horizon text-approach-faint',
+              )}
+            >
+              {state === 'done' ? <Check className="size-3.5" strokeWidth={3} /> : i + 1}
+              <span className="sr-only">{state === 'done' ? ' (done)' : ''}</span>
+            </span>
+            <span className="min-w-0">
+              <span
+                className={clsx(
+                  'block text-[0.9375rem] transition-colors duration-500',
+                  state === 'done' ? 'text-approach-faint line-through decoration-horizon' : state === 'current' ? 'text-approach' : 'text-approach-faint',
+                )}
+              >
+                {step.title}
+              </span>
+              {state !== 'done' && <span className="mt-0.5 block text-sm leading-relaxed text-approach-dim">{step.hint}</span>}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Help for the usual reasons a phone does not show up. */
+function ConnectTroubleshooting() {
+  return (
+    <details className="group mt-6 w-full text-left text-sm">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-4 text-approach-dim transition-colors hover:text-approach [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-4 transition-transform group-open:rotate-90" />
+        Phone not showing up?
+      </summary>
+      <ul className="mt-3 space-y-2.5 px-4 pl-10 leading-relaxed text-approach-dim marker:text-approach-faint [&>li]:list-disc">
+        <li>Try another cable or USB port. Many cables only charge.</li>
+        <li>Keep the phone unlocked with the screen on while it connects.</li>
+        <li>
+          Quit other apps that use the phone: Android File Transfer, OpenMTP, Android Studio. If you use adb, run{' '}
+          <code className="font-mono text-approach">adb kill-server</code>.
+        </li>
+        <li>Samsung and some others ask &ldquo;Allow access to phone data?&rdquo; on the phone. Tap Allow.</li>
+      </ul>
+    </details>
+  );
+}
+
+/** A small gold pulse that says the app is still watching. */
+function LiveDot() {
+  return (
+    <span className="relative flex size-2.5 shrink-0" aria-hidden="true">
+      <span className="absolute inline-flex size-full animate-ping rounded-full bg-ring opacity-60" />
+      <span className="relative inline-flex size-2.5 rounded-full bg-ring" />
+    </span>
+  );
+}
+
 export default function Home() {
   const {
-    isSupported, isConnected, isConnecting, files, connect, disconnect, navigate, navigateUp, navigateToPathIndex,
+    isSupported, isConnected, isConnecting, phase, phoneRestarted, cancelConnect, heldByOtherTab, takeOverPhone, files, connect, disconnect, navigate, navigateUp, navigateToPathIndex,
     downloadFile, uploadFiles, currentPath, error, clearError, isLoadingFiles, loadProgress, deviceName,
     searchQuery, setSearchQuery, sortBy, setSortBy, loadThumbnail, thumbnails, sortOrder, setSortOrder, transfers,
     goBack, goForward, goHome, canGoBack, canGoForward, pauseTransfer, resumeTransfer, cancelTransfer,
@@ -301,48 +392,91 @@ export default function Home() {
           </Link>
         </header>
 
-        <div className="relative flex flex-1 flex-col items-center justify-center px-6 pb-16">
-          <div className="pointer-events-none relative mb-6 aspect-[10/9] w-[min(92vw,34rem)]" aria-hidden="true">
-            <TransferScene mode="waiting" energy={isConnecting ? 1 : connectEnergy} className="size-full" />
+        <div className="relative flex flex-1 flex-col items-center justify-center gap-6 px-6 pb-16 lg:flex-row lg:gap-16">
+          <div className="pointer-events-none relative aspect-[10/9] w-[min(92vw,30rem)] shrink-0 lg:w-[min(46vw,36rem)]" aria-hidden="true">
+            <TransferScene mode="waiting" energy={phase !== 'idle' ? 1 : connectEnergy} className="size-full" />
           </div>
 
-          <div className="relative flex max-w-md flex-col items-center text-center">
-            {isSupported ? (
-              <>
-                <h1 className="font-display text-[2.5rem] font-extralight leading-tight">
-                  {isConnecting ? 'Reaching your phone…' : 'Connect your phone'}
-                </h1>
-                <p className="mt-4 leading-relaxed text-approach-dim">
-                  Plug it in with a USB cable, unlock it, and choose <span className="text-approach">File Transfer</span> in
-                  the USB notification.
-                </p>
-                <button
-                  onClick={connect}
-                  disabled={isConnecting}
-                  data-live={isConnecting}
-                  onPointerEnter={() => setConnectEnergy(1)}
-                  onPointerLeave={() => setConnectEnergy(0)}
-                  className="pill-orbit mt-10 h-14 pl-8 pr-2.5 text-xs"
-                >
-                  <span>{isConnecting ? 'Connecting' : 'Connect phone'}</span>
-                  <span className="grid size-9 place-items-center rounded-full border border-ring/70 text-ring" aria-hidden="true">
-                    {isConnecting ? <Loader2 className="size-4 animate-spin" /> : <span className="ring-dot !size-3" />}
-                  </span>
-                </button>
-              </>
-            ) : (
+          <div className="relative flex w-full max-w-md flex-col items-center text-center lg:items-start lg:text-left">
+            {!isSupported ? (
               <>
                 <h1 className="font-display text-[2.5rem] font-extralight leading-tight">This browser can&apos;t reach USB</h1>
                 <p className="mt-4 leading-relaxed text-approach-dim">
                   WebMTP needs WebUSB. Open this page in Chrome, Edge or Opera on your Mac.
                 </p>
               </>
+            ) : phase === 'needs-file-transfer' ? (
+              <>
+                <h1 className="font-display text-[2.5rem] font-extralight leading-tight">One tap on your phone</h1>
+                <p className="mt-4 leading-relaxed text-approach-dim">
+                  {deviceName ? <span className="text-approach">{deviceName}</span> : 'Your phone'} is plugged in. Unlock it and
+                  choose <span className="text-approach">File transfer</span> in the USB notification.
+                </p>
+                <ConnectSteps phase={phase} />
+                <p role="status" className="mt-6 flex items-center gap-3 text-sm text-approach-dim">
+                  <LiveDot />
+                  {phoneRestarted ? 'Your phone is switching modes…' : 'Waiting for your phone. Your files open on their own.'}
+                </p>
+                {phoneRestarted && (
+                  <div className="mt-6 flex flex-col items-center gap-3">
+                    <p className="text-sm leading-relaxed text-approach-dim">
+                      Nothing after a few seconds? Chrome may need you to pick the phone again.
+                    </p>
+                    <button onClick={connect} className="pill-orbit h-12 px-7 text-[0.6875rem]">
+                      Pick phone again
+                    </button>
+                  </div>
+                )}
+                <button
+                  onClick={() => void cancelConnect()}
+                  className="mt-6 text-sm text-approach-faint underline decoration-horizon underline-offset-4 transition-colors hover:text-approach"
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                <h1 className="font-display text-[2.5rem] font-extralight leading-tight">
+                  {isConnecting ? `Opening ${deviceName || 'your phone'}…` : 'Connect your phone'}
+                </h1>
+                {isConnecting ? (
+                  <p className="mt-4 leading-relaxed text-approach-dim">Reading its storage. Keep the phone unlocked.</p>
+                ) : (
+                  <ConnectSteps phase={phase} />
+                )}
+                <button
+                  onClick={connect}
+                  disabled={isConnecting}
+                  data-live={isConnecting}
+                  onPointerEnter={() => setConnectEnergy(1)}
+                  onPointerLeave={() => setConnectEnergy(0)}
+                  className="pill-orbit mt-8 h-14 pl-8 pr-2.5 text-xs"
+                >
+                  <span>{isConnecting ? 'Connecting' : 'Connect phone'}</span>
+                  <span className="grid size-9 place-items-center rounded-full border border-ring/70 text-ring" aria-hidden="true">
+                    {isConnecting ? <Loader2 className="size-4 animate-spin" /> : <span className="ring-dot !size-3" />}
+                  </span>
+                </button>
+                {!isConnecting && <ConnectTroubleshooting />}
+              </>
+            )}
+            {heldByOtherTab && (
+              <div role="alert" className="mt-8 w-full rounded-xl border border-ring/30 bg-ring/[0.06] px-4 py-3 text-sm leading-relaxed">
+                <p className="text-approach">Your phone is open in another WebMTP tab.</p>
+                <p className="mt-1 text-approach-dim">Only one tab can use it at a time. Switch to that tab, or move the phone here.</p>
+                <button onClick={() => void takeOverPhone()} className="pill-orbit mt-4 h-11 px-6 text-[0.6875rem]">
+                  Use phone here
+                </button>
+              </div>
             )}
             {error && (
-              <p role="alert" className="mt-8 flex items-start gap-2.5 text-left text-sm leading-relaxed text-recession-soft">
+              <div role="alert" className="mt-8 flex w-full items-start gap-2.5 rounded-xl border border-recession/30 bg-recession/[0.06] px-4 py-3 text-left text-sm leading-relaxed text-recession-soft">
                 <AlertCircle className="mt-0.5 size-4 shrink-0" />
-                <span>{error}</span>
-              </p>
+                <span className="flex-1">{error}</span>
+                <button onClick={clearError} aria-label="Dismiss" className="-m-1 p-1 text-recession-soft/70 hover:text-recession-soft">
+                  <X className="size-4" />
+                </button>
+              </div>
             )}
           </div>
         </div>

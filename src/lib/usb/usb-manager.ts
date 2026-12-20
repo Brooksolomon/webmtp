@@ -14,6 +14,28 @@ const REQUEST_CANCEL = 0x64;
 const REQUEST_GET_DEVICE_STATUS = 0x67;
 const CANCEL_REQUEST_CODE = 0x4001;
 
+/** The phone is attached but not in "File transfer" mode, so it offers no MTP interface. */
+export class NoMtpInterfaceError extends Error {
+    constructor(readonly deviceName: string) {
+        super('Your phone is not in File transfer mode. Unlock it, tap the USB notification and choose "File transfer".');
+        this.name = 'NoMtpInterfaceError';
+    }
+}
+
+/** Another app on this computer holds the phone's MTP interface. */
+export class DeviceBusyError extends Error {
+    constructor() {
+        super('Another app is using your phone. Quit Android File Transfer, OpenMTP, Android Studio or any other phone app on this Mac, then try again.');
+        this.name = 'DeviceBusyError';
+    }
+}
+
+export type AutoConnectResult =
+    | { status: 'connected' }
+    | { status: 'not-file-transfer'; deviceName: string }
+    | { status: 'busy' }
+    | { status: 'none' };
+
 interface MtpEndpoints {
     interfaceNumber: number;
     endpointIn: number;
@@ -75,25 +97,35 @@ export class UsbManager {
         await this.connect(device);
     }
 
-    /** Connects to a device the user already granted, if one is plugged in. */
-    async autoConnect(): Promise<boolean> {
-        if (!UsbManager.isSupported) return false;
+    /**
+     * Connects to a device the user already granted, if one is plugged in.
+     * When none can be used, says why, so the UI can tell the user what to do on the phone.
+     */
+    async autoConnect(): Promise<AutoConnectResult> {
+        if (!UsbManager.isSupported) return { status: 'none' };
         let devices: USBDevice[];
         try {
             devices = await navigator.usb.getDevices();
         } catch (error) {
             console.error('Error during auto-connect:', error);
-            return false;
+            return { status: 'none' };
         }
+        let fallback: AutoConnectResult = { status: 'none' };
         for (const device of devices) {
             try {
                 await this.connect(device);
-                return true;
+                return { status: 'connected' };
             } catch (err) {
-                console.warn('Failed to auto-connect to device:', device.productName, err);
+                if (err instanceof NoMtpInterfaceError && fallback.status === 'none') {
+                    fallback = { status: 'not-file-transfer', deviceName: err.deviceName };
+                } else if (err instanceof DeviceBusyError) {
+                    fallback = { status: 'busy' };
+                } else {
+                    console.warn('Failed to auto-connect to device:', device.productName, err);
+                }
             }
         }
-        return false;
+        return fallback;
     }
 
     async connect(device: USBDevice): Promise<void> {
@@ -109,7 +141,7 @@ export class UsbManager {
 
             const endpoints = this.findMtpInterface(device);
             if (!endpoints) {
-                throw new Error('This device does not expose an MTP interface. Unlock your phone and set USB mode to "File Transfer".');
+                throw new NoMtpInterfaceError(device.productName || 'Your phone');
             }
             this.interfaceNumber = endpoints.interfaceNumber;
             this.endpointIn = endpoints.endpointIn;
@@ -117,10 +149,19 @@ export class UsbManager {
             this.inPacketSize = endpoints.inPacketSize;
             this.outPacketSize = endpoints.outPacketSize;
 
-            try {
-                await device.claimInterface(this.interfaceNumber);
-            } catch {
-                throw new Error('Unable to claim the device. Close "Android File Transfer" or any other app using the phone and try again.');
+            // macOS's photo import service can hold a phone for a moment right after it is
+            // plugged in, so a failed claim gets a few more tries before it counts as busy.
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    await device.claimInterface(this.interfaceNumber);
+                    break;
+                } catch (err) {
+                    if (attempt >= 3) {
+                        console.warn('claimInterface failed:', err);
+                        throw new DeviceBusyError();
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 600 * (attempt + 1)));
+                }
             }
 
             // Clear any stalls left over from a previous session.

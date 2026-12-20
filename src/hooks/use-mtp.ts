@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { mtpDevice, MtpObjectInfo } from '@/lib/mtp/mtp-device';
-import { UsbManager, usbManager, type Bytes } from '@/lib/usb/usb-manager';
+import { DeviceBusyError, NoMtpInterfaceError, UsbManager, usbManager, type Bytes } from '@/lib/usb/usb-manager';
 import { MTP_ROOT_HANDLE, MtpObjectFormat } from '@/lib/mtp/constants';
 import { TransferControl, TransferController, errorMessage, isAbortError } from '@/lib/mtp/transfer-control';
 import { UploadEntry, entriesFromFileList } from '@/utils/drop';
@@ -16,6 +16,25 @@ export interface FileTransfer {
     speed?: number; // bytes per second
     direction: 'download' | 'upload';
 }
+
+/**
+ * Where the connection stands, so the connect screen can say what to do next.
+ * - idle: no phone in use yet.
+ * - opening: the browser is opening the phone and reading its storage.
+ * - needs-file-transfer: the phone is plugged in but shares no files yet, because it is
+ *   locked or still in "Charging" mode. The app waits and opens the files on its own.
+ * - ready: files are showing.
+ */
+export type ConnectionPhase = 'idle' | 'opening' | 'needs-file-transfer' | 'ready';
+
+/** How often to ask a locked phone whether its storage is available yet. */
+const STORAGE_POLL_MS = 1200;
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** WebMTP tabs use this channel to find out which of them holds the phone, and to hand it over. */
+const TAB_CHANNEL = 'webmtp-usb';
+type TabMessage = 'who-has-phone' | 'i-have-phone' | 'release-phone';
 
 export interface PathEntry {
     handle: number;
@@ -106,8 +125,12 @@ async function saveViaBlob(file: MtpObjectInfo, onProgress: ProgressFn, control:
 export function useMtp() {
     const isSupported = useSyncExternalStore(subscribeNever, () => UsbManager.isSupported, () => true);
 
-    const [isConnected, setIsConnected] = useState(false);
-    const [isConnecting, setIsConnecting] = useState(false);
+    const [phase, setPhase] = useState<ConnectionPhase>('idle');
+    // The phone dropped off USB while we waited for File transfer: it usually comes straight
+    // back in the new mode, but Chrome may need the user to pick it again.
+    const [phoneRestarted, setPhoneRestarted] = useState(false);
+    // Another WebMTP tab has the phone open; only one tab can use it at a time.
+    const [heldByOtherTab, setHeldByOtherTab] = useState(false);
     const [deviceName, setDeviceName] = useState('');
     const [storages, setStorages] = useState<StorageSummary[]>([]);
     const [currentStorageId, setCurrentStorageId] = useState<number | null>(null);
@@ -132,6 +155,10 @@ export function useMtp() {
     const locationRef = useRef<{ storageId: number | null; parent: number }>({ storageId: null, parent: MTP_ROOT_HANDLE });
     const loadGenerationRef = useRef(0);
     const connectingRef = useRef(false);
+    const phaseRef = useRef<ConnectionPhase>('idle');
+    // Bumped to stop waiting for storage (cancel, unplug or a fresh attempt).
+    const waitGenerationRef = useRef(0);
+    const tabChannelRef = useRef<BroadcastChannel | null>(null);
 
     const thumbnailGenerationRef = useRef(0);
     const requestedThumbnailsRef = useRef<Set<number>>(new Set());
@@ -257,79 +284,191 @@ export function useMtp() {
         resetThumbnails();
     }, [clearSelection, resetThumbnails]);
 
+    const changePhase = useCallback((next: ConnectionPhase) => {
+        phaseRef.current = next;
+        setPhase(next);
+        if (next === 'opening' || next === 'ready') setPhoneRestarted(false);
+    }, []);
+
+    /**
+     * Waits until the phone shares its storage, which happens once it is unlocked and in
+     * File transfer mode. Resolves to the storages, or null if the wait was cancelled or the
+     * phone went away.
+     */
+    const waitForStorage = useCallback(async (): Promise<StorageSummary[] | null> => {
+        const generation = ++waitGenerationRef.current;
+        while (generation === waitGenerationRef.current && usbManager.isConnected) {
+            await sleep(STORAGE_POLL_MS);
+            if (generation !== waitGenerationRef.current || !usbManager.isConnected) break;
+            try {
+                const found = await refreshStorages();
+                if (found.length > 0) return found;
+            } catch {
+                // A phone mid-unlock can briefly refuse requests; keep asking.
+            }
+        }
+        return null;
+    }, [refreshStorages]);
+
+    /** The phone is claimed elsewhere: ask other WebMTP tabs, then explain what to do. */
+    const reportBusy = useCallback(() => {
+        setError(new DeviceBusyError().message);
+        tabChannelRef.current?.postMessage('who-has-phone' satisfies TabMessage);
+    }, []);
+
     const connectDevice = useCallback(async (interactive: boolean) => {
         if (connectingRef.current) return;
         connectingRef.current = true;
-        setIsConnecting(true);
-        if (interactive) setError(null);
+        waitGenerationRef.current++;
+        if (interactive) {
+            setError(null);
+            setHeldByOtherTab(false);
+        }
+        const previousPhase = phaseRef.current;
 
         try {
             if (!usbManager.isConnected) {
                 if (interactive) {
                     await usbManager.requestDevice();
-                } else if (!(await usbManager.autoConnect())) {
-                    return;
+                } else {
+                    const result = await usbManager.autoConnect();
+                    if (result.status === 'not-file-transfer') {
+                        setDeviceName(result.deviceName);
+                        changePhase('needs-file-transfer');
+                        return;
+                    }
+                    if (result.status === 'busy') reportBusy();
+                    if (result.status !== 'connected') return;
                 }
             }
-            setIsConnected(true);
+            changePhase('opening');
             setDeviceName(usbManager.deviceName);
 
             await mtpDevice.openSession();
-            const found = await refreshStorages();
+            let found = await refreshStorages();
             if (found.length === 0) {
-                throw new Error('No storage found. Unlock your phone, choose "File Transfer" in the USB notification, then connect again.');
+                // Locked, or File transfer not chosen yet: wait for the phone instead of failing.
+                changePhase('needs-file-transfer');
+                connectingRef.current = false;
+                const waited = await waitForStorage();
+                if (!waited) return;
+                found = waited;
             }
             setCurrentStorageId(found[0].id);
             await loadFiles(found[0].id, MTP_ROOT_HANDLE);
+            changePhase('ready');
         } catch (err) {
+            if (err instanceof NoMtpInterfaceError) {
+                // Charging-only mode. Switching to File transfer re-attaches the phone, and the
+                // USB connect listener picks it up from there.
+                setDeviceName(err.deviceName);
+                changePhase('needs-file-transfer');
+                return;
+            }
             // Closing the device chooser without picking anything is not an error.
             const dismissed = (err as { name?: string }).name === 'NotFoundError';
-            if (!dismissed) {
+            if (err instanceof DeviceBusyError) {
+                reportBusy();
+            } else if (!dismissed) {
                 console.error(err);
                 setError(errorMessage(err));
             }
+            changePhase(dismissed ? previousPhase : 'idle');
             await usbManager.disconnect();
         } finally {
             connectingRef.current = false;
-            setIsConnecting(false);
         }
-    }, [loadFiles, refreshStorages]);
+    }, [changePhase, loadFiles, refreshStorages, reportBusy, waitForStorage]);
 
     const connect = useCallback(() => connectDevice(true), [connectDevice]);
+
+    /** Asks the WebMTP tab that holds the phone to let go, then connects here. */
+    const takeOverPhone = useCallback(async () => {
+        tabChannelRef.current?.postMessage('release-phone' satisfies TabMessage);
+        setError(null);
+        setHeldByOtherTab(false);
+        await sleep(700);
+        await connectDevice(false);
+    }, [connectDevice]);
+
+    /** Stops waiting for the phone and returns to the start. */
+    const cancelConnect = useCallback(async () => {
+        waitGenerationRef.current++;
+        changePhase('idle');
+        setPhoneRestarted(false);
+        await mtpDevice.closeSession();
+        await usbManager.disconnect();
+    }, [changePhase]);
 
     const disconnect = useCallback(async () => {
         controllersRef.current.forEach(controller => controller.cancel());
         await mtpDevice.closeSession();
         await usbManager.disconnect();
-    }, []);
+        changePhase('idle');
+    }, [changePhase]);
 
-    const onUsbConnected = useEffectEvent(() => setIsConnected(true));
     const onUsbDisconnected = useEffectEvent(() => {
         controllersRef.current.forEach(controller => controller.cancel());
-        setIsConnected(false);
-        setDeviceName('');
+        waitGenerationRef.current++;
         resetBrowserState();
+        if (phaseRef.current === 'needs-file-transfer') {
+            // Choosing File transfer makes the phone drop off USB and come back. Keep guiding.
+            setPhoneRestarted(true);
+        } else {
+            setDeviceName('');
+            changePhase('idle');
+        }
+    });
+    // Any phone leaving USB while we wait for File transfer is most likely ours switching modes.
+    const onDeviceDetached = useEffectEvent(() => {
+        if (phaseRef.current === 'needs-file-transfer') setPhoneRestarted(true);
     });
     const onDeviceAttached = useEffectEvent(() => {
         if (!usbManager.isConnected) void connectDevice(false);
+    });
+    const onTabMessage = useEffectEvent((message: TabMessage) => {
+        if (message === 'who-has-phone') {
+            if (usbManager.isConnected) tabChannelRef.current?.postMessage('i-have-phone' satisfies TabMessage);
+        } else if (message === 'i-have-phone') {
+            if (!usbManager.isConnected) {
+                setHeldByOtherTab(true);
+                setError(null);
+            }
+        } else if (message === 'release-phone' && usbManager.isConnected) {
+            waitGenerationRef.current++;
+            controllersRef.current.forEach(controller => controller.cancel());
+            void mtpDevice.closeSession()
+                .then(() => usbManager.disconnect())
+                .then(() => setError('Your phone moved to another WebMTP tab.'));
+        }
     });
 
     useEffect(() => {
         if (!UsbManager.isSupported) return;
 
-        usbManager.on('connected', onUsbConnected);
         usbManager.on('disconnected', onUsbDisconnected);
-        navigator.usb.addEventListener('connect', onDeviceAttached);
+        // Listen before the hook's own handler resets the phase, so a mode switch is noticed.
+        const handleDetach = () => onDeviceDetached();
+        const handleAttach = () => onDeviceAttached();
+        navigator.usb.addEventListener('disconnect', handleDetach);
+        navigator.usb.addEventListener('connect', handleAttach);
+        const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(TAB_CHANNEL);
+        if (channel) channel.onmessage = (event: MessageEvent<TabMessage>) => onTabMessage(event.data);
+        tabChannelRef.current = channel;
 
         // Reconnect to a previously authorised device, or resume a connection kept by this tab.
         const autoConnectTimer = setTimeout(() => void connectDevice(false), 0);
 
         const thumbnailUrls = thumbnailUrlsRef;
+        const waitGeneration = waitGenerationRef;
         return () => {
             clearTimeout(autoConnectTimer);
-            usbManager.off('connected', onUsbConnected);
+            waitGeneration.current++;
             usbManager.off('disconnected', onUsbDisconnected);
-            navigator.usb.removeEventListener('connect', onDeviceAttached);
+            navigator.usb.removeEventListener('disconnect', handleDetach);
+            navigator.usb.removeEventListener('connect', handleAttach);
+            channel?.close();
+            tabChannelRef.current = null;
             thumbnailUrls.current.forEach(url => URL.revokeObjectURL(url));
             thumbnailUrls.current = [];
         };
@@ -748,8 +887,13 @@ export function useMtp() {
 
     return {
         isSupported,
-        isConnected,
-        isConnecting,
+        phase,
+        phoneRestarted,
+        heldByOtherTab,
+        takeOverPhone,
+        isConnected: phase === 'ready',
+        isConnecting: phase === 'opening',
+        cancelConnect,
         isLoadingFiles,
         loadProgress,
         deviceName,
