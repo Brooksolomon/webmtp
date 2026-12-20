@@ -1,12 +1,31 @@
-
-import { usbManager } from '../usb/usb-manager';
-import { MtpPacket, MtpContainer } from './mtp-packet';
-import { MtpOperationCode, MtpResponseCode, MtpContainerType, MtpObjectFormat } from './constants';
+import { usbManager, type Bytes } from '../usb/usb-manager';
+import {
+    MTP_HEADER_SIZE,
+    MtpContainer,
+    MtpReader,
+    buildCommand,
+    buildDataContainer,
+    encodeMtpString,
+    toMtpDateTime,
+    writeContainerHeader,
+} from './mtp-packet';
+import {
+    MTP_ROOT_HANDLE,
+    MTP_U32_MAX,
+    MtpAssociationType,
+    MtpContainerType,
+    MtpObjectFormat,
+    MtpObjectProperty,
+    MtpOperationCode,
+    MtpResponseCode,
+} from './constants';
+import { TransferControl, abortError, throwIfAborted } from './transfer-control';
 
 export interface MtpObjectInfo {
     storageId: number;
     format: number;
     protectionStatus: number;
+    /** Size in bytes. Unlike the raw 32-bit MTP field, this is the real size even above 4 GB. */
     compressedSize: number;
     thumbFormat: number;
     thumbCompressedSize: number;
@@ -26,692 +45,612 @@ export interface MtpObjectInfo {
     handle: number;
 }
 
-export class MtpDevice {
-    private transactionId: number = 1;
-    private sessionId: number = 0;
-    private transactionLock: Promise<void> = Promise.resolve();
+export interface MtpStorageInfo {
+    id: number;
+    description: string;
+    capacity: number;
+    freeSpace: number;
+}
 
-    constructor() { }
+export interface MtpDeviceInfo {
+    manufacturer: string;
+    model: string;
+    operations: Set<number>;
+}
+
+const FRIENDLY_ERRORS: Partial<Record<number, string>> = {
+    [MtpResponseCode.StoreFull]: 'the device storage is full',
+    [MtpResponseCode.StoreReadOnly]: 'the storage is read-only',
+    [MtpResponseCode.ObjectWriteProtected]: 'the item is write-protected',
+    [MtpResponseCode.AccessDenied]: 'access denied by the device',
+    [MtpResponseCode.InvalidObjectHandle]: 'the item no longer exists on the device',
+    [MtpResponseCode.InvalidParentObject]: 'the destination folder no longer exists',
+    [MtpResponseCode.StoreNotAvailable]: 'the storage is not available (is the phone unlocked?)',
+    [MtpResponseCode.DeviceBusy]: 'the device is busy',
+    [MtpResponseCode.OperationNotSupported]: 'the device does not support this operation',
+    [MtpResponseCode.PartialDeletion]: 'only some items could be deleted',
+    [MtpResponseCode.SessionNotOpen]: 'the session was closed by the device',
+};
+
+export class MtpError extends Error {
+    constructor(public readonly code: number, operation: number) {
+        const opName = MtpOperationCode[operation] ?? `0x${operation.toString(16)}`;
+        const reason = FRIENDLY_ERRORS[code] ?? MtpResponseCode[code] ?? `0x${code.toString(16)}`;
+        super(`${opName} failed: ${reason}`);
+        this.name = 'MtpError';
+    }
+}
+
+interface TransactionOptions {
+    dataOut?: Bytes;
+    /** Expected size of the incoming data phase, to size the first USB read. */
+    dataInHint?: number;
+    transactionId?: number;
+}
+
+interface TransactionResult {
+    params: number[];
+    data: Bytes | null;
+}
+
+// Transfer files in 4 MB chunks: large enough to keep round trips low, small enough
+// for responsive progress, pause and cancel. Must stay a multiple of the USB packet size.
+const CHUNK_SIZE = 4 * 1024 * 1024;
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+function concatBytes(a: Bytes, b: Bytes): Bytes {
+    const out = new Uint8Array(a.byteLength + b.byteLength);
+    out.set(a, 0);
+    out.set(b, a.byteLength);
+    return out;
+}
+
+export class MtpDevice {
+    private transactionId = 1;
+    private transactionLock: Promise<void> = Promise.resolve();
+    /** Bytes read from the bulk IN pipe that belong to the next container. */
+    private pending: Bytes | null = null;
+    /** A read that was abandoned after a timeout; it still owns the next bytes on the pipe. */
+    private orphanRead: Promise<Bytes> | null = null;
+    private operations: Set<number> = new Set();
+
+    constructor() {
+        usbManager.on('disconnected', () => {
+            this.pending = null;
+            this.orphanRead = null;
+            this.operations = new Set();
+            this.transactionId = 1;
+        });
+    }
+
+    supports(operation: number): boolean {
+        return this.operations.has(operation);
+    }
+
+    // ---------------------------------------------------------------- transport
+
+    private runExclusive<T>(action: () => Promise<T>): Promise<T> {
+        const previous = this.transactionLock;
+        let release!: () => void;
+        this.transactionLock = new Promise<void>(resolve => { release = resolve; });
+        return previous.then(action).finally(release);
+    }
 
     private nextTransactionId(): number {
-        return this.transactionId++;
+        const id = this.transactionId;
+        // 0 is reserved for OpenSession and 0xFFFFFFFF is invalid.
+        this.transactionId = id >= 0xFFFFFFFE ? 1 : id + 1;
+        return id;
     }
 
-    async connect() {
-        await usbManager.requestDevice();
-    }
-
-    async openSession() {
-        this.sessionId = 1; // Usually starts at 1
-
-        // OpenSession MUST use TransactionID 0
-        const response = await this.performTransaction(MtpOperationCode.OpenSession, [this.sessionId], 0);
-
-        if (response.code === MtpResponseCode.SessionAlreadyOpen) {
-            console.warn('Session already open, resetting...');
-            // Try to close and re-open
-            await this.performTransaction(MtpOperationCode.CloseSession, [], 0);
-            const retry = await this.performTransaction(MtpOperationCode.OpenSession, [this.sessionId], 0);
-            if (retry.code !== MtpResponseCode.OK) {
-                throw new Error(`Failed to open session after reset: ${retry.code.toString(16)}`);
+    /** Reads from the bulk IN pipe, skipping the zero-length packets that terminate transfers. */
+    private async readNonEmpty(length: number): Promise<Bytes> {
+        for (let attempt = 0; attempt < 4; attempt++) {
+            let chunk: Bytes;
+            if (this.orphanRead) {
+                const orphan = this.orphanRead;
+                this.orphanRead = null;
+                chunk = await orphan;
+            } else {
+                chunk = await usbManager.transferIn(usbManager.alignIn(length));
             }
-        } else if (response.code !== MtpResponseCode.OK) {
-            throw new Error(`Failed to open session: ${response.code.toString(16)}`);
+            if (chunk.byteLength > 0) return chunk;
+        }
+        throw new Error('The device sent no data');
+    }
+
+    private async readContainer(sizeHint = 0): Promise<MtpContainer> {
+        let buf: Bytes;
+        if (this.pending) {
+            buf = this.pending;
+            this.pending = null;
+        } else {
+            buf = await this.readNonEmpty(Math.max(sizeHint, 512));
+        }
+        // Some devices send the header as its own packet.
+        while (buf.byteLength < MTP_HEADER_SIZE) {
+            buf = concatBytes(buf, await this.readNonEmpty(512));
         }
 
-        // Reset transaction ID after new session
-        this.transactionId = 1;
-        console.log('Session Opened');
+        const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const length = view.getUint32(0, true);
+        const type = view.getUint16(4, true) as MtpContainerType;
+        const code = view.getUint16(6, true);
+        const transactionId = view.getUint32(8, true);
+
+        if (length < MTP_HEADER_SIZE || length === MTP_U32_MAX) {
+            throw new Error('Malformed MTP container received from the device');
+        }
+
+        if (buf.byteLength >= length) {
+            if (buf.byteLength > length) this.pending = buf.subarray(length);
+            return { length, type, code, transactionId, payload: buf.subarray(MTP_HEADER_SIZE, length) };
+        }
+
+        const payload = new Uint8Array(length - MTP_HEADER_SIZE);
+        payload.set(buf.subarray(MTP_HEADER_SIZE));
+        let filled = buf.byteLength - MTP_HEADER_SIZE;
+        while (filled < payload.byteLength) {
+            const chunk = await usbManager.transferIn(usbManager.alignIn(payload.byteLength - filled));
+            if (chunk.byteLength === 0) throw new Error('The device ended the transfer early');
+            const take = Math.min(chunk.byteLength, payload.byteLength - filled);
+            payload.set(chunk.subarray(0, take), filled);
+            filled += take;
+            if (take < chunk.byteLength) this.pending = chunk.subarray(take);
+        }
+        return { length, type, code, transactionId, payload };
     }
+
+    /** Reads the response container of `transactionId`, discarding stale responses of cancelled transactions. */
+    private async readResponse(operation: number, transactionId: number, first?: MtpContainer): Promise<number[]> {
+        let container = first ?? await this.readContainer();
+        for (let skipped = 0; skipped < 2; skipped++) {
+            const isStale = container.type === MtpContainerType.Response
+                && transactionId !== 0
+                && container.transactionId !== 0
+                && container.transactionId < transactionId;
+            if (!isStale) break;
+            container = await this.readContainer();
+        }
+        if (container.type !== MtpContainerType.Response) {
+            throw new Error(`Unexpected MTP container type ${container.type}`);
+        }
+        if (container.code !== MtpResponseCode.OK) {
+            throw new MtpError(container.code, operation);
+        }
+        const view = new DataView(container.payload.buffer, container.payload.byteOffset, container.payload.byteLength);
+        const params: number[] = [];
+        for (let offset = 0; offset + 4 <= view.byteLength; offset += 4) {
+            params.push(view.getUint32(offset, true));
+        }
+        return params;
+    }
+
+    /** Sends a zero-length packet when a transfer ended exactly on a packet boundary. */
+    private async terminateOut(bytesSent: number): Promise<void> {
+        if (bytesSent % usbManager.packetSizeOut === 0) {
+            await usbManager.transferOut(new Uint8Array(0));
+        }
+    }
+
+    /** Runs one complete transaction. The caller must hold the transaction lock. */
+    private async transact(operation: number, params: number[], options: TransactionOptions = {}): Promise<TransactionResult> {
+        const tid = options.transactionId ?? this.nextTransactionId();
+        await usbManager.transferOut(buildCommand(operation, tid, params));
+
+        if (options.dataOut) {
+            const container = buildDataContainer(operation, tid, options.dataOut);
+            await usbManager.transferOut(container);
+            await this.terminateOut(container.byteLength);
+        }
+
+        const hint = options.dataInHint ? options.dataInHint + MTP_HEADER_SIZE : 0;
+        const first = await this.readContainer(hint);
+        if (first.type === MtpContainerType.Data) {
+            const responseParams = await this.readResponse(operation, tid);
+            return { params: responseParams, data: first.payload };
+        }
+        return { params: await this.readResponse(operation, tid, first), data: null };
+    }
+
+    private run(operation: number, params: number[] = [], options?: TransactionOptions): Promise<TransactionResult> {
+        return this.runExclusive(() => this.transact(operation, params, options));
+    }
+
+    private async runForData(operation: number, params: number[] = [], dataInHint?: number): Promise<Bytes> {
+        const { data } = await this.run(operation, params, { dataInHint });
+        if (!data) throw new Error(`${MtpOperationCode[operation]} returned no data`);
+        return data;
+    }
+
+    /**
+     * Abandons a transaction whose data phase was interrupted, so the next command starts
+     * from a clean state. Best effort: the device's cooperation varies between vendors.
+     */
+    private async cancelTransaction(transactionId: number): Promise<number | null> {
+        let responseCode: number | null = null;
+        try {
+            await usbManager.sendCancelRequest(transactionId);
+            for (let attempt = 0; attempt < 50; attempt++) {
+                if (await usbManager.getDeviceStatus() === MtpResponseCode.OK) break;
+                await sleep(100);
+            }
+            // Most devices answer an interrupted transaction with a response container.
+            // Drain it, but do not wait forever for devices that send nothing.
+            const read = usbManager.transferIn(usbManager.alignIn(512));
+            read.catch(() => { });
+            const drained = await Promise.race([read, sleep(1500).then(() => null)]);
+            if (!drained) {
+                this.orphanRead = read;
+            } else if (drained.byteLength >= MTP_HEADER_SIZE) {
+                const view = new DataView(drained.buffer, drained.byteOffset, drained.byteLength);
+                if (view.getUint16(4, true) === MtpContainerType.Response) responseCode = view.getUint16(6, true);
+            }
+        } catch (err) {
+            console.warn('Failed to cancel MTP transaction cleanly:', err);
+        }
+        this.pending = null;
+        return responseCode;
+    }
+
+    // ------------------------------------------------------------------ session
+
+    async openSession(): Promise<void> {
+        this.pending = null;
+        this.orphanRead = null;
+
+        // GetDeviceInfo is valid outside a session; it tells us which operations exist.
+        try {
+            const info = await this.getDeviceInfo();
+            this.operations = info.operations;
+        } catch (err) {
+            console.warn('GetDeviceInfo failed; assuming the basic operation set', err);
+            this.operations = new Set();
+        }
+
+        const sessionId = 1;
+        try {
+            // OpenSession must use transaction ID 0.
+            await this.run(MtpOperationCode.OpenSession, [sessionId], { transactionId: 0 });
+        } catch (err) {
+            if (!(err instanceof MtpError) || err.code !== MtpResponseCode.SessionAlreadyOpen) throw err;
+            // A previous page left its session open: close it and start fresh.
+            await this.run(MtpOperationCode.CloseSession).catch(() => { });
+            await this.run(MtpOperationCode.OpenSession, [sessionId], { transactionId: 0 });
+        }
+        this.transactionId = 1;
+    }
+
+    async closeSession(): Promise<void> {
+        await this.run(MtpOperationCode.CloseSession).catch(() => { });
+    }
+
+    async getDeviceInfo(): Promise<MtpDeviceInfo> {
+        const reader = new MtpReader(await this.runForData(MtpOperationCode.GetDeviceInfo));
+        reader.u16(); // standard version
+        reader.u32(); // vendor extension id
+        reader.u16(); // vendor extension version
+        reader.string(); // vendor extension description
+        reader.u16(); // functional mode
+        const operations = new Set(reader.u16Array());
+        reader.u16Array(); // events
+        reader.u16Array(); // device properties
+        reader.u16Array(); // capture formats
+        reader.u16Array(); // playback formats
+        const manufacturer = reader.string();
+        const model = reader.string();
+        return { manufacturer, model, operations };
+    }
+
+    // ------------------------------------------------------------------ storage
 
     async getStorageIds(): Promise<number[]> {
-        const data = await this.performTransactionWithData(MtpOperationCode.GetStorageIDs, []);
-        // Parse array of uint32
-        const view = new DataView(data);
-        const count = view.getUint32(0, true);
-        const ids: number[] = [];
-        for (let i = 0; i < count; i++) {
-            ids.push(view.getUint32(4 + (i * 4), true));
-        }
-        return ids;
+        return new MtpReader(await this.runForData(MtpOperationCode.GetStorageIDs)).u32Array();
     }
 
-    async getObjectHandles(storageId: number, parentHandle: number = 0xFFFFFFFF, format: number = 0): Promise<number[]> {
-        // Parent 0xFFFFFFFF means root
-        // Format 0 means all formats
-        const data = await this.performTransactionWithData(MtpOperationCode.GetObjectHandles, [storageId, format, parentHandle]);
-        const view = new DataView(data);
-        const count = view.getUint32(0, true);
-        const handles: number[] = [];
-        for (let i = 0; i < count; i++) {
-            handles.push(view.getUint32(4 + (i * 4), true));
-        }
-        return handles;
+    async getStorageInfo(storageId: number): Promise<MtpStorageInfo> {
+        const reader = new MtpReader(await this.runForData(MtpOperationCode.GetStorageInfo, [storageId]));
+        reader.u16(); // storage type
+        reader.u16(); // filesystem type
+        reader.u16(); // access capability
+        const capacity = reader.u64();
+        const freeSpace = reader.u64();
+        reader.u32(); // free space in objects
+        const description = reader.string();
+        return { id: storageId, description, capacity, freeSpace };
+    }
+
+    // ------------------------------------------------------------------ objects
+
+    async getObjectHandles(storageId: number, parentHandle: number = MTP_ROOT_HANDLE, format = 0): Promise<number[]> {
+        const data = await this.runForData(MtpOperationCode.GetObjectHandles, [storageId, format, parentHandle]);
+        return new MtpReader(data).u32Array();
     }
 
     async getObjectInfo(handle: number): Promise<MtpObjectInfo> {
-        const data = await this.performTransactionWithData(MtpOperationCode.GetObjectInfo, [handle]);
-        const view = new DataView(data);
-
-        // Parsing ObjectInfo Dataset (PIMA 15740)
-        // Offsets are approximate, need to handle variable length strings carefully
-        let offset = 0;
-        const storageId = view.getUint32(offset, true); offset += 4;
-        const format = view.getUint16(offset, true); offset += 2;
-        const protectionStatus = view.getUint16(offset, true); offset += 2;
-        const compressedSize = view.getUint32(offset, true); offset += 4;
-        const thumbFormat = view.getUint16(offset, true); offset += 2;
-        const thumbCompressedSize = view.getUint32(offset, true); offset += 4;
-        const thumbPixWidth = view.getUint32(offset, true); offset += 4;
-        const thumbPixHeight = view.getUint32(offset, true); offset += 4;
-        const imagePixWidth = view.getUint32(offset, true); offset += 4;
-        const imagePixHeight = view.getUint32(offset, true); offset += 4;
-        const imageBitDepth = view.getUint32(offset, true); offset += 4;
-        const parentHandle = view.getUint32(offset, true); offset += 4;
-        const associationType = view.getUint16(offset, true); offset += 2;
-        const associationDesc = view.getUint32(offset, true); offset += 4;
-        const sequenceNumber = view.getUint32(offset, true); offset += 4;
-
-        const readString = () => {
-            const numChars = view.getUint8(offset); offset += 1;
-            if (numChars === 0) return '';
-            let str = '';
-            for (let i = 0; i < numChars; i++) {
-                // MTP strings are UTF-16LE
-                const charCode = view.getUint16(offset, true);
-                if (charCode !== 0) str += String.fromCharCode(charCode);
-                offset += 2;
-            }
-            return str;
+        const reader = new MtpReader(await this.runForData(MtpOperationCode.GetObjectInfo, [handle]));
+        const info: MtpObjectInfo = {
+            storageId: reader.u32(),
+            format: reader.u16(),
+            protectionStatus: reader.u16(),
+            compressedSize: reader.u32(),
+            thumbFormat: reader.u16(),
+            thumbCompressedSize: reader.u32(),
+            thumbPixWidth: reader.u32(),
+            thumbPixHeight: reader.u32(),
+            imagePixWidth: reader.u32(),
+            imagePixHeight: reader.u32(),
+            imageBitDepth: reader.u32(),
+            parentHandle: reader.u32(),
+            associationType: reader.u16(),
+            associationDesc: reader.u32(),
+            sequenceNumber: reader.u32(),
+            filename: reader.string(),
+            dateCreated: reader.string(),
+            dateModified: reader.string(),
+            keywords: reader.string(),
+            handle,
         };
 
-        const filename = readString();
-        const dateCreated = readString();
-        const dateModified = readString();
-        const keywords = readString();
-
-        return {
-            storageId, format, protectionStatus, compressedSize,
-            thumbFormat, thumbCompressedSize, thumbPixWidth, thumbPixHeight,
-            imagePixWidth, imagePixHeight, imageBitDepth, parentHandle,
-            associationType, associationDesc, sequenceNumber,
-            filename, dateCreated, dateModified, keywords,
-            handle
-        };
+        // The 32-bit size field saturates for files of 4 GB and more; ask for the real size.
+        if (info.compressedSize === MTP_U32_MAX && info.format !== MtpObjectFormat.Association) {
+            try {
+                info.compressedSize = await this.getObjectSize(handle);
+            } catch (err) {
+                console.warn(`Could not read the 64-bit size of ${info.filename}`, err);
+            }
+        }
+        return info;
     }
 
-    private async runInLock<T>(action: () => Promise<T>): Promise<T> {
-        const previousLock = this.transactionLock;
-        let releaseLock: () => void;
-        const newLock = new Promise<void>(resolve => { releaseLock = resolve; });
-        // Chain the new lock to the previous one to ensure order
-        this.transactionLock = newLock;
+    private async getObjectSize(handle: number): Promise<number> {
+        const data = await this.runForData(MtpOperationCode.GetObjectPropValue, [handle, MtpObjectProperty.ObjectSize]);
+        return new MtpReader(data).u64();
+    }
 
-        // Wait for the previous transaction to complete (success or failure)
-        await previousLock.catch(() => { });
+    /** Lists the children of a folder. Items that vanish while listing are skipped. */
+    async listObjects(
+        storageId: number,
+        parentHandle: number,
+        options: { onProgress?: (done: number, total: number) => void; isStale?: () => boolean } = {},
+    ): Promise<MtpObjectInfo[]> {
+        const handles = await this.getObjectHandles(storageId, parentHandle);
+        const objects: MtpObjectInfo[] = [];
+        for (let i = 0; i < handles.length; i++) {
+            if (options.isStale?.()) break;
+            try {
+                objects.push(await this.getObjectInfo(handles[i]));
+            } catch (err) {
+                if (!(err instanceof MtpError)) throw err;
+                console.warn(`Skipping object ${handles[i]}:`, err.message);
+            }
+            if ((i + 1) % 25 === 0 || i === handles.length - 1) options.onProgress?.(i + 1, handles.length);
+        }
+        return objects;
+    }
 
+    async getThumbnail(handle: number): Promise<Bytes | null> {
         try {
-            return await action();
-        } finally {
-            releaseLock!();
-        }
-    }
-
-    // Generic transaction handler
-    private async performTransaction(opCode: number, params: number[], forceTransactionId?: number): Promise<MtpContainer> {
-        return this.runInLock(async () => {
-            const tid = forceTransactionId !== undefined ? forceTransactionId : this.nextTransactionId();
-            const command = MtpPacket.createCommand(opCode, tid, params);
-
-            await usbManager.transferOut(command);
-
-            // Read response
-            const result = await usbManager.transferIn(512); // Read header
-            if (!result.data) throw new Error('No data received');
-
-            const container = MtpPacket.parseContainer(result.data.buffer as ArrayBuffer);
-            return container;
-        });
-    }
-
-    private async performTransactionWithData(opCode: number, params: number[]): Promise<ArrayBuffer> {
-        return this.runInLock(async () => {
-            const tid = this.nextTransactionId();
-            const command = MtpPacket.createCommand(opCode, tid, params);
-
-            await usbManager.transferOut(command);
-
-            // Read Data Phase
-            // First read header to get length
-            const headerResult = await usbManager.transferIn(512);
-            if (!headerResult.data) throw new Error('No data received');
-
-            const headerContainer = MtpPacket.parseContainer(headerResult.data.buffer as ArrayBuffer);
-
-            if (headerContainer.type === MtpContainerType.Response) {
-                // Something went wrong, we got a response instead of data
-                throw new Error(`Expected data, got response: ${headerContainer.code.toString(16)}`);
-            }
-
-            if (headerContainer.type !== MtpContainerType.Data) {
-                throw new Error(`Unexpected container type: ${headerContainer.type}`);
-            }
-
-            // If the data is larger than what we read (512 bytes), we need to read the rest
-            const totalLength = headerContainer.length;
-            const bytesRead = headerResult.data.byteLength;
-            const bytesRemaining = totalLength - bytesRead;
-
-            let completePayload = new Uint8Array(totalLength - 12); // -12 for header
-
-            // Copy initial chunk
-            completePayload.set(new Uint8Array(headerContainer.payload), 0);
-            let currentOffset = headerContainer.payload.byteLength;
-
-            if (bytesRemaining > 0) {
-                let remaining = bytesRemaining;
-                while (remaining > 0) {
-                    const chunk = await usbManager.transferIn(remaining); // Try to read all
-                    if (!chunk.data) break;
-                    completePayload.set(new Uint8Array(chunk.data.buffer), currentOffset);
-                    currentOffset += chunk.data.byteLength;
-                    remaining -= chunk.data.byteLength;
-                }
-            }
-
-            // Read Response Phase
-            const responseResult = await usbManager.transferIn(512);
-            if (responseResult.data) {
-                const responseContainer = MtpPacket.parseContainer(responseResult.data.buffer as ArrayBuffer);
-                if (responseContainer.code !== MtpResponseCode.OK) {
-                    throw new Error(`Transaction failed: ${responseContainer.code.toString(16)}`);
-                }
-            }
-
-            return completePayload.buffer;
-        });
-    }
-
-    async readFile(handle: number, onProgress?: (loaded: number, total: number) => void, control?: { signal: AbortSignal, pause?: () => Promise<void> }): Promise<Uint8Array> {
-        // Check for abort before doing any work
-        if (control?.signal.aborted) {
-            throw new Error('Transfer aborted');
-        }
-
-        const info = await this.getObjectInfo(handle);
-        const totalSize = info.compressedSize;
-
-        // Check for abort again after getting info
-        if (control?.signal.aborted) {
-            throw new Error('Transfer aborted');
-        }
-
-        // Add safety check for extremely large files that might cause memory issues
-        if (totalSize > 4 * 1024 * 1024 * 1024) { // 4GB limit
-            throw new Error('File too large for memory-based download');
-        }
-
-        const resultBuffer = new Uint8Array(totalSize);
-        let offset = 0;
-
-        // Use 8MB chunks for GetPartialObject to reduce round-trip overhead
-        const CHUNK_SIZE = 4 * 1024 * 1024;
-
-        while (offset < totalSize) {
-            if (control?.signal.aborted) {
-                throw new Error('Transfer aborted');
-            }
-
-            if (control?.pause) {
-                await control.pause();
-            }
-
-            const remaining = totalSize - offset;
-            const readSize = Math.min(remaining, CHUNK_SIZE);
-
-            // GetPartialObject (0x101B) params: [Handle, Offset, BytesToRead]
-            // Note: This supports up to 4GB files. For larger files, we'd need 64-bit extension support.
-            const chunkBuffer = await this.performTransactionWithData(
-                MtpOperationCode.GetPartialObject,
-                [handle, offset, readSize]
-            );
-
-            const chunk = new Uint8Array(chunkBuffer);
-            resultBuffer.set(chunk, offset);
-            offset += chunk.byteLength;
-
-            if (onProgress) onProgress(offset, totalSize);
-        }
-
-        return resultBuffer;
-    }
-
-    async getThumbnail(handle: number): Promise<Uint8Array | null> {
-        try {
-            // Check if it has a thumbnail first? 
-            // We can just try GetThumb (0x100A)
-            const data = await this.performTransactionWithData(MtpOperationCode.GetThumb, [handle]);
-            return new Uint8Array(data);
-        } catch (e) {
-            // It's common for files to not have thumbnails
+            const { data } = await this.run(MtpOperationCode.GetThumb, [handle]);
+            return data && data.byteLength > 0 ? data : null;
+        } catch (err) {
+            // Many files simply have no thumbnail; only transport failures are noteworthy.
+            if (!(err instanceof MtpError)) console.warn('Thumbnail request failed', err);
             return null;
         }
     }
 
-    // Helper to encode MTP string
-    private encodeString(str: string): Uint8Array {
-        if (!str) return new Uint8Array([0]);
-        const numChars = str.length + 1;
-        const buf = new Uint8Array(1 + numChars * 2);
-        buf[0] = numChars;
-        let offset = 1;
-        for (let i = 0; i < str.length; i++) {
-            const code = str.charCodeAt(i);
-            buf[offset++] = code & 0xFF;
-            buf[offset++] = code >> 8;
+    // ----------------------------------------------------------------- download
+
+    /**
+     * Streams an object to `sink` chunk by chunk. Each chunk is its own transaction, so
+     * other operations can interleave and pause/cancel take effect between chunks.
+     */
+    async downloadObject(
+        handle: number,
+        size: number,
+        sink: (chunk: Bytes) => Promise<void>,
+        onProgress?: (loaded: number, total: number) => void,
+        control?: TransferControl,
+    ): Promise<void> {
+        const has64 = this.supports(MtpOperationCode.GetPartialObject64);
+        if (size > MTP_U32_MAX && !has64) {
+            throw new Error('This device cannot transfer files larger than 4 GB over MTP');
         }
-        // Null terminator
-        buf[offset++] = 0;
-        buf[offset++] = 0;
-        return buf;
+
+        let offset = 0;
+        let lastWrite: Promise<void> = Promise.resolve();
+
+        while (offset < size) {
+            await control?.waitIfPaused();
+            throwIfAborted(control);
+
+            const want = Math.min(CHUNK_SIZE, size - offset);
+            const needs64 = offset + want > MTP_U32_MAX;
+            const data = needs64
+                ? await this.runForData(
+                    MtpOperationCode.GetPartialObject64,
+                    [handle, offset % 2 ** 32, Math.floor(offset / 2 ** 32), want],
+                    want,
+                )
+                : await this.runForData(MtpOperationCode.GetPartialObject, [handle, offset, want], want);
+
+            if (data.byteLength === 0) throw new Error('The device returned no data for this file');
+
+            // Write the previous chunk while this one was being read, without letting
+            // unwritten chunks pile up when the disk is slower than USB.
+            await lastWrite;
+            lastWrite = sink(data);
+            lastWrite.catch(() => { });
+
+            offset += data.byteLength;
+            onProgress?.(Math.min(offset, size), size);
+        }
+
+        await lastWrite;
     }
 
-    private createObjectInfo(filename: string, size: number, format: number, parentHandle: number, storageId: number): ArrayBuffer {
-        const filenameBytes = this.encodeString(filename);
-        const dateString = new Date().toISOString().replace(/[-T:.Z]/g, '').slice(0, 15); // YYYYMMDDThhmmss
-        const dateBytes = this.encodeString(dateString);
+    // ------------------------------------------------------------------- upload
 
-        // Calculate total size
-        // Fixed fields: 
-        // StorageID (4) + Format (2) + Protection (2) + Size (4) + 
-        // ThumbFormat (2) + ThumbSize (4) + ThumbW (4) + ThumbH (4) + 
-        // ImageW (4) + ImageH (4) + BitDepth (4) + 
-        // Parent (4) + AssocType (2) + AssocDesc (4) + SeqNum (4)
-        // = 52 bytes
-        // + Strings (Filename, DateCreated, DateModified, Keywords)
+    private buildObjectInfo(filename: string, size: number, format: number, parentHandle: number, storageId: number, modified: Date): Bytes {
+        const filenameBytes = encodeMtpString(filename);
+        const dateBytes = encodeMtpString(toMtpDateTime(modified));
+        const isFolder = format === MtpObjectFormat.Association;
 
+        // 52 bytes of fixed fields, then filename, date created, date modified and empty keywords.
         const fixedSize = 52;
-        const totalSize = fixedSize + filenameBytes.length + dateBytes.length * 2 + 1; // +1 for empty keywords (0)
-
-        const buffer = new ArrayBuffer(totalSize);
-        const view = new DataView(buffer);
+        const buffer = new Uint8Array(fixedSize + filenameBytes.length + dateBytes.length * 2 + 1);
+        const view = new DataView(buffer.buffer);
         let offset = 0;
 
         view.setUint32(offset, storageId, true); offset += 4;
         view.setUint16(offset, format, true); offset += 2;
-        view.setUint16(offset, 0, true); offset += 2; // Protection Status
-        view.setUint32(offset, size, true); offset += 4;
+        view.setUint16(offset, 0, true); offset += 2; // protection status
+        view.setUint32(offset, Math.min(size, MTP_U32_MAX), true); offset += 4;
+        offset += 2 + 4 + 4 + 4; // thumbnail format, size, width, height
+        offset += 4 + 4 + 4; // image width, height, bit depth
+        view.setUint32(offset, parentHandle === MTP_ROOT_HANDLE ? 0 : parentHandle, true); offset += 4;
+        view.setUint16(offset, isFolder ? MtpAssociationType.GenericFolder : MtpAssociationType.Undefined, true); offset += 2;
+        offset += 4 + 4; // association description, sequence number
 
-        // Thumb fields (0)
-        view.setUint16(offset, 0, true); offset += 2;
-        view.setUint32(offset, 0, true); offset += 4;
-        view.setUint32(offset, 0, true); offset += 4;
-        view.setUint32(offset, 0, true); offset += 4;
-
-        // Image fields (0)
-        view.setUint32(offset, 0, true); offset += 4;
-        view.setUint32(offset, 0, true); offset += 4;
-        view.setUint32(offset, 0, true); offset += 4;
-
-        view.setUint32(offset, parentHandle, true); offset += 4;
-        view.setUint16(offset, 0, true); offset += 2; // Association Type
-        view.setUint32(offset, 0, true); offset += 4; // Association Desc
-        view.setUint32(offset, 0, true); offset += 4; // Sequence Num
-
-        // Strings
-        new Uint8Array(buffer).set(filenameBytes, offset); offset += filenameBytes.length;
-        new Uint8Array(buffer).set(dateBytes, offset); offset += dateBytes.length; // Date Created
-        new Uint8Array(buffer).set(dateBytes, offset); offset += dateBytes.length; // Date Modified
-        view.setUint8(offset, 0); // Empty keywords
+        buffer.set(filenameBytes, offset); offset += filenameBytes.length;
+        buffer.set(dateBytes, offset); offset += dateBytes.length;
+        buffer.set(dateBytes, offset); offset += dateBytes.length;
+        buffer[offset] = 0; // empty keywords
 
         return buffer;
     }
 
-    private async performTransactionWithDataOut(opCode: number, params: number[], data: ArrayBuffer): Promise<MtpContainer> {
-        return this.runInLock(async () => {
-            const tid = this.nextTransactionId();
-            const command = MtpPacket.createCommand(opCode, tid, params);
-            await usbManager.transferOut(command);
-
-            // Send Data Header
-            const header = new ArrayBuffer(12);
-            const view = new DataView(header);
-            view.setUint32(0, 12 + data.byteLength, true);
-            view.setUint16(4, MtpContainerType.Data, true);
-            view.setUint16(6, opCode, true);
-            view.setUint32(8, tid, true);
-            await usbManager.transferOut(header);
-
-            // Send Data
-            await usbManager.transferOut(data);
-
-            // Read Response
-            const result = await usbManager.transferIn(512);
-            if (!result.data) throw new Error('No response received');
-            return MtpPacket.parseContainer(result.data.buffer as ArrayBuffer);
-        });
+    /** Sends SendObjectInfo and returns the handle the device reserved. Caller holds the lock. */
+    private async sendObjectInfo(filename: string, size: number, format: number, parentHandle: number, storageId: number, modified: Date): Promise<number> {
+        const { params } = await this.transact(
+            MtpOperationCode.SendObjectInfo,
+            [storageId, parentHandle],
+            { dataOut: this.buildObjectInfo(filename, size, format, parentHandle, storageId, modified) },
+        );
+        // Response parameters: storage ID, parent handle, new object handle.
+        return params[2] ?? 0;
     }
 
-    async uploadFile(file: File, parentHandle: number, storageId: number, onProgress?: (sent: number, total: number) => void, control?: { signal: AbortSignal, pause?: () => Promise<void> }): Promise<void> {
-        console.log(`Starting upload: ${file.name} (${file.size} bytes) to parent ${parentHandle}`);
-        return this.runInLock(async () => {
-            if (control?.signal.aborted) throw new Error('Aborted');
+    /** Uploads a file into `parentHandle` and returns the new object's handle. */
+    async uploadFile(
+        file: Blob,
+        filename: string,
+        parentHandle: number,
+        storageId: number,
+        onProgress?: (sent: number, total: number) => void,
+        control?: TransferControl,
+        modified: Date = new Date(),
+    ): Promise<number> {
+        // SendObject must directly follow SendObjectInfo, so both run under one lock.
+        return this.runExclusive(async () => {
+            await control?.waitIfPaused();
+            throwIfAborted(control);
 
-            // 1. SendObjectInfo
-            const objectInfo = this.createObjectInfo(file.name, file.size, MtpObjectFormat.Undefined, parentHandle, storageId);
-            console.log(`Generated ObjectInfo: ${objectInfo.byteLength} bytes`);
+            const total = file.size;
+            // Sizes that do not fit the 32-bit fields are announced as "unknown"; the
+            // device then reads until the short packet that ends the transfer.
+            const oversized = total > MTP_U32_MAX - MTP_HEADER_SIZE;
 
-            const tid1 = this.nextTransactionId();
-            console.log(`Sending SendObjectInfo Command (TID: ${tid1})`);
-            const command1 = MtpPacket.createCommand(MtpOperationCode.SendObjectInfo, tid1, [storageId, parentHandle]);
-            await usbManager.transferOut(command1);
-
-            // Combine Header + ObjectInfo Data
-            // Combining to avoid small packet issues
-            const combinedInfoSize = 12 + objectInfo.byteLength;
-            const combinedInfoBuffer = new Uint8Array(combinedInfoSize);
-            const viewInfo = new DataView(combinedInfoBuffer.buffer);
-
-            viewInfo.setUint32(0, combinedInfoSize, true);
-            viewInfo.setUint16(4, MtpContainerType.Data, true);
-            viewInfo.setUint16(6, MtpOperationCode.SendObjectInfo, true);
-            viewInfo.setUint32(8, tid1, true);
-
-            combinedInfoBuffer.set(new Uint8Array(objectInfo), 12);
-
-            console.log(`Sending ObjectInfo Data Packet (${combinedInfoSize} bytes)`);
-            await usbManager.transferOut(combinedInfoBuffer);
-
-            // Read Response for SendObjectInfo
-            console.log('Waiting for SendObjectInfo response...');
-            const result1 = await usbManager.transferIn(512);
-            if (!result1.data) throw new Error('No response received for SendObjectInfo');
-            const container1 = MtpPacket.parseContainer(result1.data.buffer as ArrayBuffer);
-            console.log(`SendObjectInfo Response: ${container1.code.toString(16)}`);
-
-            if (container1.code !== MtpResponseCode.OK) {
-                throw new Error(`Failed to send object info: ${container1.code.toString(16)}`);
-            }
-
-            if (control?.signal.aborted) throw new Error('Aborted');
-            if (control?.pause) await control.pause();
-
-            // 2. SendObject
-            // MUST follow immediately
-            const tid2 = this.nextTransactionId();
-            console.log(`Sending SendObject Command (TID: ${tid2})`);
-            const command2 = MtpPacket.createCommand(MtpOperationCode.SendObject, tid2, []);
-            await usbManager.transferOut(command2);
-
-            // Send Data Header + First Chunk
-            const CHUNK_SIZE = 4 * 1024 * 1024; // 8MB chunks
-
-            // We need to ensure that if we are sending multiple chunks, the first transfer (Header + Chunk)
-            // is a multiple of the USB Max Packet Size (512 bytes).
-            // Otherwise, a short packet (remainder) might be interpreted by the USB controller as End of Transfer.
-            // Header is 12 bytes.
-            // If we use CHUNK_SIZE (8MB) as the total first transfer size, it is aligned (8*1024*1024 % 512 === 0).
-            // So the data part should be CHUNK_SIZE - 12.
-
-            const firstChunkSize = Math.min(file.size, CHUNK_SIZE - 12);
-            const firstChunk = file.slice(0, firstChunkSize);
-            const firstChunkBuffer = await firstChunk.arrayBuffer();
-
-            const combinedSize = 12 + firstChunkSize;
-            const combinedBuffer = new Uint8Array(combinedSize);
-            const view2 = new DataView(combinedBuffer.buffer);
-
-            // Header
-            view2.setUint32(0, 12 + file.size, true); // Total length of Data Phase
-            view2.setUint16(4, MtpContainerType.Data, true);
-            view2.setUint16(6, MtpOperationCode.SendObject, true);
-            view2.setUint32(8, tid2, true);
-
-            // Payload
-            combinedBuffer.set(new Uint8Array(firstChunkBuffer), 12);
-
-            console.log(`Sending combined header + first chunk: ${combinedSize} bytes`);
-
-            // Start reading the next chunk BEFORE we send the current one (Pipeline)
-            let offset = firstChunkSize;
-            let nextChunkPromise: Promise<ArrayBuffer> | null = null;
-
-            if (offset < file.size) {
-                const nextChunkSize = Math.min(file.size - offset, CHUNK_SIZE);
-                nextChunkPromise = file.slice(offset, offset + nextChunkSize).arrayBuffer();
-            }
-
-            await usbManager.transferOut(combinedBuffer);
-
-            if (onProgress) onProgress(firstChunkSize, file.size);
-
-            let chunkCount = 1;
-
-            while (offset < file.size) {
-                if (control?.signal.aborted) throw new Error('Aborted');
-                if (control?.pause) await control.pause();
-
-                // Wait for the chunk we started reading previously
-                if (!nextChunkPromise) {
-                    // Should not happen if logic is correct, but fallback
-                    const chunkSize = Math.min(file.size - offset, CHUNK_SIZE);
-                    nextChunkPromise = file.slice(offset, offset + chunkSize).arrayBuffer();
-                }
-
-                const buffer = await nextChunkPromise;
-                const currentChunkSize = buffer.byteLength;
-
-                // Start reading the NEXT chunk immediately
-                const nextOffset = offset + currentChunkSize;
-                if (nextOffset < file.size) {
-                    const nextSize = Math.min(file.size - nextOffset, CHUNK_SIZE);
-                    nextChunkPromise = file.slice(nextOffset, nextOffset + nextSize).arrayBuffer();
-                } else {
-                    nextChunkPromise = null;
-                }
-
-                console.log(`Sending chunk ${chunkCount++}: ${buffer.byteLength} bytes (Offset: ${offset})`);
-                await usbManager.transferOut(buffer);
-
-                offset += currentChunkSize;
-                if (onProgress) onProgress(offset, file.size);
-            }
-
-            // Read Response for SendObject
-            console.log('Waiting for SendObject response...');
-            const result2 = await usbManager.transferIn(512);
-            if (!result2.data) throw new Error('No response received for SendObject');
-            const container2 = MtpPacket.parseContainer(result2.data.buffer as ArrayBuffer);
-            console.log(`SendObject Response: ${container2.code.toString(16)}`);
-
-            if (container2.code !== MtpResponseCode.OK) {
-                throw new Error(`Failed to send object: ${container2.code.toString(16)}`);
-            }
-            console.log('Upload complete');
-        });
-    }
-
-    async readLargeFile(handle: number, totalSize: number, writer: WritableStreamDefaultWriter<Uint8Array>, onProgress?: (loaded: number, total: number) => void, control?: { signal: AbortSignal, pause?: () => Promise<void> }): Promise<void> {
-        let offset = 0;
-        const CHUNK_SIZE = 4 * 1024 * 1024; // 8MB
-
-        let previousWritePromise = Promise.resolve();
-
-        while (offset < totalSize) {
-            if (control?.signal.aborted) {
-                // Ensure we wait for any pending write before throwing
-                await previousWritePromise.catch(() => { });
-                throw new Error('Transfer aborted');
-            }
-
-            if (control?.pause) {
-                await control.pause();
-            }
-
-            const remaining = totalSize - offset;
-            const readSize = Math.min(remaining, CHUNK_SIZE);
-
-            // 1. Fetch from USB
-            const chunkBuffer = await this.performTransactionWithData(
-                MtpOperationCode.GetPartialObject,
-                [handle, offset, readSize]
+            const handle = await this.sendObjectInfo(
+                filename, oversized ? MTP_U32_MAX : total, MtpObjectFormat.Undefined, parentHandle, storageId, modified,
             );
 
-            // 2. Wait for previous write to complete
-            // This ensures we don't buffer too much in memory if disk is slow,
-            // but allows parallelism if disk is fast enough.
-            await previousWritePromise;
+            const tid = this.nextTransactionId();
+            await usbManager.transferOut(buildCommand(MtpOperationCode.SendObject, tid));
 
-            // 3. Start writing current chunk in background
-            const chunk = new Uint8Array(chunkBuffer);
-            previousWritePromise = writer.write(chunk);
+            try {
+                // The first transfer carries the header, so it holds 12 bytes less file data;
+                // that keeps every transfer but the last a multiple of the packet size.
+                const readChunk = (offset: number) => {
+                    const length = offset === 0 ? CHUNK_SIZE - MTP_HEADER_SIZE : CHUNK_SIZE;
+                    const promise = file.slice(offset, Math.min(total, offset + length)).arrayBuffer();
+                    promise.catch(() => { });
+                    return promise;
+                };
 
-            offset += chunk.byteLength;
+                let offset = 0;
+                let bytesOnWire = 0;
+                let nextRead: Promise<ArrayBuffer> | null = readChunk(0);
 
-            if (onProgress) onProgress(offset, totalSize);
-        }
+                while (nextRead) {
+                    // Cancelling works here, between chunks; a pause holds the device.
+                    await control?.waitIfPaused();
+                    throwIfAborted(control);
 
-        // Ensure the last chunk is written
-        await previousWritePromise;
-    }
+                    const data: Bytes = new Uint8Array(await nextRead);
+                    const nextOffset: number = offset + data.byteLength;
+                    // Read the following chunk from disk while this one goes out over USB.
+                    nextRead = nextOffset < total ? readChunk(nextOffset) : null;
 
-    async createFolder(name: string, parentHandle: number, storageId: number): Promise<number> {
-        console.log(`Creating folder: ${name} in ${parentHandle}`);
-        return this.runInLock(async () => {
-            // 1. SendObjectInfo
-            const objectInfo = this.createObjectInfo(name, 0, MtpObjectFormat.Association, parentHandle, storageId);
-            const tid1 = this.nextTransactionId();
-            const command1 = MtpPacket.createCommand(MtpOperationCode.SendObjectInfo, tid1, [storageId, parentHandle]);
-            await usbManager.transferOut(command1);
+                    let packet: Bytes = data;
+                    if (offset === 0) {
+                        packet = new Uint8Array(MTP_HEADER_SIZE + data.byteLength);
+                        const containerLength = oversized ? MTP_U32_MAX : MTP_HEADER_SIZE + total;
+                        writeContainerHeader(packet, containerLength, MtpContainerType.Data, MtpOperationCode.SendObject, tid);
+                        packet.set(data, MTP_HEADER_SIZE);
+                    } else if (data.byteLength === 0) {
+                        throw new Error('The file could not be read completely');
+                    }
 
-            // Combine Header + ObjectInfo Data
-            const combinedInfoSize = 12 + objectInfo.byteLength;
-            const combinedInfoBuffer = new Uint8Array(combinedInfoSize);
-            const viewInfo = new DataView(combinedInfoBuffer.buffer);
+                    await usbManager.transferOut(packet);
+                    bytesOnWire += packet.byteLength;
+                    offset = nextOffset;
+                    onProgress?.(offset, total);
+                }
 
-            viewInfo.setUint32(0, combinedInfoSize, true);
-            viewInfo.setUint16(4, MtpContainerType.Data, true);
-            viewInfo.setUint16(6, MtpOperationCode.SendObjectInfo, true);
-            viewInfo.setUint32(8, tid1, true);
-
-            combinedInfoBuffer.set(new Uint8Array(objectInfo), 12);
-
-            await usbManager.transferOut(combinedInfoBuffer);
-
-            // Read Response
-            const result1 = await usbManager.transferIn(512);
-            if (!result1.data) throw new Error('No response received for SendObjectInfo');
-            const container1 = MtpPacket.parseContainer(result1.data.buffer as ArrayBuffer);
-            if (container1.code !== MtpResponseCode.OK) {
-                throw new Error(`Failed to create folder info: ${container1.code.toString(16)}`);
+                await this.terminateOut(bytesOnWire);
+            } catch (err) {
+                // The device is still waiting for the rest of the data phase.
+                const code = await this.cancelTransaction(tid);
+                if (control?.signal.aborted) throw abortError();
+                // Prefer the device's own explanation (e.g. storage full) over the USB error.
+                const deviceRefused = code !== null
+                    && code !== MtpResponseCode.OK
+                    && code !== MtpResponseCode.TransactionCancelled;
+                throw deviceRefused ? new MtpError(code, MtpOperationCode.SendObject) : err;
             }
 
-            const viewResponse = new DataView(container1.payload);
-            // Payload is [StorageID, ParentHandle, Handle]
-            // But wait, parseContainer returns payload as ArrayBuffer.
-            // The payload in the response container contains the params.
-            // MTP Response Block: Length(4), Type(2), Code(2), TransactionID(4), P1(4), P2(4), P3(4)...
-            // My MtpPacket.parseContainer extracts the payload (P1, P2, P3...).
-            // So payload[0-3] is P1, [4-7] is P2, [8-11] is P3.
-            // SendObjectInfo response: StorageID, ParentHandle, Handle.
-            // So Handle is P3.
-
-            const handle = viewResponse.getUint32(8, true);
-            console.log(`Folder created with handle: ${handle}`);
-
-            // 2. SendObject (Empty data for folder)
-            const tid2 = this.nextTransactionId();
-            const command2 = MtpPacket.createCommand(MtpOperationCode.SendObject, tid2, []);
-            await usbManager.transferOut(command2);
-
-            // Send Data Header (Length 12, size 0)
-            const header2 = new ArrayBuffer(12);
-            const view2 = new DataView(header2);
-            view2.setUint32(0, 12, true);
-            view2.setUint16(4, MtpContainerType.Data, true);
-            view2.setUint16(6, MtpOperationCode.SendObject, true);
-            view2.setUint32(8, tid2, true);
-            await usbManager.transferOut(header2);
-
-            // No data payload
-
-            // Read Response
-            const result2 = await usbManager.transferIn(512);
-            if (!result2.data) throw new Error('No response received for SendObject');
-            const container2 = MtpPacket.parseContainer(result2.data.buffer as ArrayBuffer);
-            if (container2.code !== MtpResponseCode.OK) {
-                throw new Error(`Failed to complete folder creation: ${container2.code.toString(16)}`);
-            }
-
+            await this.readResponse(MtpOperationCode.SendObject, tid);
             return handle;
         });
     }
 
+    /** Creates a folder and returns its handle. Folders have no data, so no SendObject follows. */
+    async createFolder(name: string, parentHandle: number, storageId: number): Promise<number> {
+        return this.runExclusive(() =>
+            this.sendObjectInfo(name, 0, MtpObjectFormat.Association, parentHandle, storageId, new Date()),
+        );
+    }
+
+    // ---------------------------------------------------------------- mutations
+
+    /** Deletes an object; folders are deleted together with their contents. */
     async deleteObject(handle: number): Promise<void> {
-        console.log(`Deleting object with handle: ${handle}`);
-        const response = await this.performTransaction(MtpOperationCode.DeleteObject, [handle]);
-        if (response.code !== MtpResponseCode.OK) {
-            throw new Error(`Failed to delete object: ${response.code.toString(16)}`);
-        }
+        await this.run(MtpOperationCode.DeleteObject, [handle, 0]);
     }
 
     async renameObject(handle: number, newName: string): Promise<void> {
-        console.log(`Renaming object ${handle} to: ${newName}`);
-
-        // MTP Property Code for Object File Name is 0xDC07
-        const OBJECT_FILE_NAME_PROP = 0xDC07;
-
-        const nameBytes = this.encodeString(newName);
-
-        return this.runInLock(async () => {
-            const tid = this.nextTransactionId();
-            const command = MtpPacket.createCommand(MtpOperationCode.SetObjectPropValue, tid, [handle, OBJECT_FILE_NAME_PROP]);
-            await usbManager.transferOut(command);
-
-            // Send Data Header + String
-            const combinedSize = 12 + nameBytes.length;
-            const combinedBuffer = new Uint8Array(combinedSize);
-            const view = new DataView(combinedBuffer.buffer);
-
-            view.setUint32(0, combinedSize, true);
-            view.setUint16(4, MtpContainerType.Data, true);
-            view.setUint16(6, MtpOperationCode.SetObjectPropValue, true);
-            view.setUint32(8, tid, true);
-
-            combinedBuffer.set(nameBytes, 12);
-
-            await usbManager.transferOut(combinedBuffer);
-
-            // Read Response
-            const result = await usbManager.transferIn(512);
-            if (!result.data) throw new Error('No response received for SetObjectPropValue');
-            const container = MtpPacket.parseContainer(result.data.buffer as ArrayBuffer);
-            if (container.code !== MtpResponseCode.OK) {
-                throw new Error(`Failed to rename object: ${container.code.toString(16)}`);
-            }
-        });
+        await this.run(
+            MtpOperationCode.SetObjectPropValue,
+            [handle, MtpObjectProperty.ObjectFileName],
+            { dataOut: encodeMtpString(newName) },
+        );
     }
 
     async moveObject(handle: number, storageId: number, newParentHandle: number): Promise<void> {
-        console.log(`Moving object ${handle} to parent ${newParentHandle}`);
-        const response = await this.performTransaction(MtpOperationCode.MoveObject, [handle, storageId, newParentHandle]);
-        if (response.code !== MtpResponseCode.OK) {
-            throw new Error(`Failed to move object: ${response.code.toString(16)}`);
-        }
+        // For MoveObject and CopyObject the root is addressed as parent 0.
+        const parent = newParentHandle === MTP_ROOT_HANDLE ? 0 : newParentHandle;
+        await this.run(MtpOperationCode.MoveObject, [handle, storageId, parent]);
     }
 
     async copyObject(handle: number, storageId: number, newParentHandle: number): Promise<number> {
-        console.log(`Copying object ${handle} to parent ${newParentHandle}`);
-        const response = await this.performTransaction(MtpOperationCode.CopyObject, [handle, storageId, newParentHandle]);
-        if (response.code !== MtpResponseCode.OK) {
-            throw new Error(`Failed to copy object: ${response.code.toString(16)}`);
-        }
-
-        // Response contains the new object handle
-        const view = new DataView(response.payload);
-        const newHandle = view.getUint32(0, true);
-        return newHandle;
+        const parent = newParentHandle === MTP_ROOT_HANDLE ? 0 : newParentHandle;
+        const { params } = await this.run(MtpOperationCode.CopyObject, [handle, storageId, parent]);
+        return params[0] ?? 0;
     }
 }
 
 export const mtpDevice = new MtpDevice();
+

@@ -1,8 +1,9 @@
-
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { mtpDevice, MtpObjectInfo } from '@/lib/mtp/mtp-device';
-import { usbManager } from '@/lib/usb/usb-manager';
-import { MtpObjectFormat } from '@/lib/mtp/constants';
+import { UsbManager, usbManager, type Bytes } from '@/lib/usb/usb-manager';
+import { MTP_ROOT_HANDLE, MtpObjectFormat } from '@/lib/mtp/constants';
+import { TransferControl, TransferController, errorMessage, isAbortError } from '@/lib/mtp/transfer-control';
+import { UploadEntry, entriesFromFileList } from '@/utils/drop';
 
 export interface FileTransfer {
     id: string;
@@ -16,21 +17,105 @@ export interface FileTransfer {
     direction: 'download' | 'upload';
 }
 
+export interface PathEntry {
+    handle: number;
+    name: string;
+}
+
+export interface StorageSummary {
+    id: number;
+    name: string;
+    capacity: number;
+    freeSpace: number;
+}
+
+type ProgressFn = (loaded: number, total: number) => void;
+type TransferWork = (onProgress: ProgressFn, control: TransferControl) => Promise<void>;
+
+interface NavState {
+    stacks: PathEntry[][];
+    index: number;
+}
+
+const INITIAL_NAV: NavState = { stacks: [[]], index: 0 };
+
+const isFolder = (file: MtpObjectInfo) => file.format === MtpObjectFormat.Association;
+const isVideo = (file: MtpObjectInfo) =>
+    file.format === MtpObjectFormat.MPEG || file.format === MtpObjectFormat.AVI
+    || file.format === MtpObjectFormat.WMV || file.format === MtpObjectFormat.MP4;
+
+const subscribeNever = () => () => { };
+
+/** Returns `name`, or "name (1).ext" etc. if that name is already taken in `dir`. */
+async function uniqueFileName(dir: FileSystemDirectoryHandle, name: string): Promise<string> {
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    for (let n = 0; ; n++) {
+        const candidate = n === 0 ? name : `${base} (${n})${ext}`;
+        try {
+            await dir.getFileHandle(candidate);
+        } catch (err) {
+            if ((err as { name?: string }).name === 'NotFoundError') return candidate;
+            throw err;
+        }
+    }
+}
+
+/** Streams a device file into a local file handle, leaving nothing half-written behind on failure. */
+async function saveToHandle(
+    file: MtpObjectInfo,
+    handle: FileSystemFileHandle,
+    onProgress: ProgressFn,
+    control: TransferControl,
+    removeOnFailure: () => Promise<void>,
+): Promise<void> {
+    const writable = await handle.createWritable();
+    try {
+        await mtpDevice.downloadObject(file.handle, file.compressedSize, chunk => writable.write(chunk), onProgress, control);
+        await writable.close();
+    } catch (err) {
+        await writable.abort().catch(() => { });
+        await removeOnFailure().catch(() => { });
+        throw err;
+    }
+}
+
+/** Fallback for browsers without the File System Access API: buffer in memory, then save. */
+async function saveViaBlob(file: MtpObjectInfo, onProgress: ProgressFn, control: TransferControl): Promise<void> {
+    const parts: Bytes[] = [];
+    await mtpDevice.downloadObject(
+        file.handle,
+        file.compressedSize,
+        async chunk => { parts.push(chunk); },
+        onProgress,
+        control,
+    );
+    const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    // The browser needs the URL until it has started saving the blob.
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
 export function useMtp() {
-    // ... (existing state)
+    const isSupported = useSyncExternalStore(subscribeNever, () => UsbManager.isSupported, () => true);
+
     const [isConnected, setIsConnected] = useState(false);
     const [isConnecting, setIsConnecting] = useState(false);
-    const [files, setFiles] = useState<MtpObjectInfo[]>([]);
+    const [deviceName, setDeviceName] = useState('');
+    const [storages, setStorages] = useState<StorageSummary[]>([]);
     const [currentStorageId, setCurrentStorageId] = useState<number | null>(null);
-    const [currentParentHandle, setCurrentParentHandle] = useState<number>(0xFFFFFFFF); // Root
-    const [pathStack, setPathStack] = useState<{ handle: number, name: string }[]>([]);
-
-    // History for navigation
-    const [history, setHistory] = useState<{ handle: number, name: string }[][]>([[]]);
-    const [historyIndex, setHistoryIndex] = useState(0);
-
-    const [error, setError] = useState<string | null>(null);
+    const [nav, setNav] = useState<NavState>(INITIAL_NAV);
+    const [files, setFiles] = useState<MtpObjectInfo[]>([]);
     const [isLoadingFiles, setIsLoadingFiles] = useState(false);
+    const [loadProgress, setLoadProgress] = useState<{ done: number; total: number } | null>(null);
+    const [error, setError] = useState<string | null>(null);
     const [searchQuery, setSearchQuery] = useState('');
     const [sortBy, setSortBy] = useState<'name' | 'date' | 'size'>('name');
     const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
@@ -38,636 +123,537 @@ export function useMtp() {
     const [transfers, setTransfers] = useState<FileTransfer[]>([]);
     const [selectedFiles, setSelectedFiles] = useState<Set<number>>(new Set());
     const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null);
-
     const [thumbnails, setThumbnails] = useState<Record<number, string>>({});
 
-    const loadedThumbnailsRef = useRef<Set<number>>(new Set());
+    const pathStack = nav.stacks[nav.index];
+    const currentParentHandle = pathStack.at(-1)?.handle ?? MTP_ROOT_HANDLE;
+
+    // The folder currently shown, readable from async code without stale closures.
+    const locationRef = useRef<{ storageId: number | null; parent: number }>({ storageId: null, parent: MTP_ROOT_HANDLE });
+    const loadGenerationRef = useRef(0);
+    const connectingRef = useRef(false);
+
+    const thumbnailGenerationRef = useRef(0);
+    const requestedThumbnailsRef = useRef<Set<number>>(new Set());
     const thumbnailQueueRef = useRef<MtpObjectInfo[]>([]);
-    const isProcessingQueueRef = useRef(false);
+    const thumbnailUrlsRef = useRef<string[]>([]);
+    const isProcessingThumbnailsRef = useRef(false);
+    const activeDownloadsRef = useRef(0);
 
-    // Transfer controls
-    const transferControlsRef = useRef<Record<string, {
-        abortController: AbortController,
-        resume?: () => void,
-        isPaused: boolean
-    }>>({});
+    const controllersRef = useRef<Map<string, TransferController>>(new Map());
 
-    useEffect(() => {
-        const onConnected = () => setIsConnected(true);
-        const onDisconnected = () => {
-            setIsConnected(false);
-            setFiles([]);
-            setPathStack([]);
-            setHistory([[]]);
-            setHistoryIndex(0);
-            setCurrentStorageId(null);
-            setIsLoadingFiles(false);
-            setThumbnails({});
-            loadedThumbnailsRef.current.clear();
-        };
+    const clearError = useCallback(() => setError(null), []);
 
-        usbManager.on('connected', onConnected);
-        usbManager.on('disconnected', onDisconnected);
+    const clearSelection = useCallback(() => {
+        setSelectedFiles(new Set());
+        setLastSelectedIndex(null);
+    }, []);
 
-        // Auto-connect on mount
-        usbManager.autoConnect().then(connected => {
-            if (connected) {
-                // If connected, we need to initialize session
-                connect();
-            }
-        });
+    // ------------------------------------------------------------- thumbnails
 
-        // Listen for global USB connect events to trigger auto-connect
-        const handleUsbConnect = () => {
-            if (!usbManager.isConnected) {
-                usbManager.autoConnect().then(connected => {
-                    if (connected) connect();
-                });
-            }
-        };
-        navigator.usb.addEventListener('connect', handleUsbConnect);
-
-        return () => {
-            usbManager.off('connected', onConnected);
-            usbManager.off('disconnected', onDisconnected);
-            navigator.usb.removeEventListener('connect', handleUsbConnect);
-        };
+    const resetThumbnails = useCallback(() => {
+        thumbnailGenerationRef.current++;
+        thumbnailQueueRef.current = [];
+        requestedThumbnailsRef.current.clear();
+        thumbnailUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+        thumbnailUrlsRef.current = [];
+        setThumbnails({});
     }, []);
 
     const processThumbnailQueue = useCallback(async () => {
-        if (isProcessingQueueRef.current) return;
-
-        isProcessingQueueRef.current = true;
-
-        while (thumbnailQueueRef.current.length > 0) {
-            // Check if any transfer is downloading
-            const hasActiveDownload = await new Promise<boolean>(resolve => {
-                setTransfers(prev => {
-                    resolve(prev.some(t => t.status === 'downloading'));
-                    return prev;
-                });
-            });
-
-            if (hasActiveDownload) {
-                // Stop processing queue if download is active
-                break;
-            }
-
-            const file = thumbnailQueueRef.current.shift();
-            if (!file) continue;
-
-            try {
-                // Small delay to allow UI updates and prevent USB choking
-                await new Promise(resolve => setTimeout(resolve, 10));
+        if (isProcessingThumbnailsRef.current) return;
+        isProcessingThumbnailsRef.current = true;
+        try {
+            // Downloads get the USB link to themselves; thumbnails resume when they finish.
+            while (thumbnailQueueRef.current.length > 0 && activeDownloadsRef.current === 0) {
+                // Newest request first: it is the one the user is looking at right now.
+                const file = thumbnailQueueRef.current.pop()!;
+                const generation = thumbnailGenerationRef.current;
 
                 const data = await mtpDevice.getThumbnail(file.handle);
-                if (data) {
-                    const blob = new Blob([data as unknown as BlobPart], { type: 'image/jpeg' });
-                    const url = URL.createObjectURL(blob);
-                    setThumbnails(prev => ({ ...prev, [file.handle]: url }));
-                }
-            } catch (err) {
-                console.warn(`Failed to load thumbnail for ${file.filename}`, err);
-            }
-        }
+                if (!data || generation !== thumbnailGenerationRef.current) continue;
 
-        isProcessingQueueRef.current = false;
+                const url = URL.createObjectURL(new Blob([data], { type: 'image/jpeg' }));
+                thumbnailUrlsRef.current.push(url);
+                setThumbnails(prev => ({ ...prev, [file.handle]: url }));
+            }
+        } finally {
+            isProcessingThumbnailsRef.current = false;
+        }
     }, []);
 
-    // Trigger queue processing when transfers change (e.g. when all downloads finish)
-    useEffect(() => {
-        processThumbnailQueue();
-    }, [transfers, processThumbnailQueue]);
+    const loadThumbnail = useCallback((file: MtpObjectInfo) => {
+        if (requestedThumbnailsRef.current.has(file.handle)) return;
+        // Devices often report size 0 for video thumbnails that they can still generate.
+        if (file.thumbCompressedSize === 0 && !isVideo(file)) return;
 
+        requestedThumbnailsRef.current.add(file.handle);
+        thumbnailQueueRef.current.push(file);
+        void processThumbnailQueue();
+    }, [processThumbnailQueue]);
+
+    // ---------------------------------------------------------------- listing
+
+    const loadFiles = useCallback(async (storageId: number, parentHandle: number) => {
+        const generation = ++loadGenerationRef.current;
+        const isStale = () => generation !== loadGenerationRef.current;
+        locationRef.current = { storageId, parent: parentHandle };
+
+        setIsLoadingFiles(true);
+        setLoadProgress(null);
+        resetThumbnails();
+
+        try {
+            const list = await mtpDevice.listObjects(storageId, parentHandle, {
+                isStale,
+                onProgress: (done, total) => {
+                    if (!isStale()) setLoadProgress({ done, total });
+                },
+            });
+            if (isStale()) return;
+            setFiles(list);
+        } catch (err) {
+            if (isStale()) return;
+            console.error(err);
+            setFiles([]);
+            setError(`Failed to load files: ${errorMessage(err)}`);
+        } finally {
+            if (!isStale()) setIsLoadingFiles(false);
+        }
+    }, [resetThumbnails]);
+
+    const refresh = useCallback(async () => {
+        const { storageId, parent } = locationRef.current;
+        if (storageId !== null) await loadFiles(storageId, parent);
+    }, [loadFiles]);
+
+    const refreshStorages = useCallback(async () => {
+        const ids = await mtpDevice.getStorageIds();
+        const summaries: StorageSummary[] = [];
+        for (const [index, id] of ids.entries()) {
+            try {
+                const info = await mtpDevice.getStorageInfo(id);
+                summaries.push({ id, name: info.description || `Storage ${index + 1}`, capacity: info.capacity, freeSpace: info.freeSpace });
+            } catch {
+                summaries.push({ id, name: `Storage ${index + 1}`, capacity: 0, freeSpace: 0 });
+            }
+        }
+        setStorages(summaries);
+        return summaries;
+    }, []);
+
+    // ------------------------------------------------------------- connection
+
+    const resetBrowserState = useCallback(() => {
+        loadGenerationRef.current++;
+        locationRef.current = { storageId: null, parent: MTP_ROOT_HANDLE };
+        setFiles([]);
+        setNav(INITIAL_NAV);
+        setStorages([]);
+        setCurrentStorageId(null);
+        setIsLoadingFiles(false);
+        setLoadProgress(null);
+        clearSelection();
+        resetThumbnails();
+    }, [clearSelection, resetThumbnails]);
+
+    const connectDevice = useCallback(async (interactive: boolean) => {
+        if (connectingRef.current) return;
+        connectingRef.current = true;
+        setIsConnecting(true);
+        if (interactive) setError(null);
+
+        try {
+            if (!usbManager.isConnected) {
+                if (interactive) {
+                    await usbManager.requestDevice();
+                } else if (!(await usbManager.autoConnect())) {
+                    return;
+                }
+            }
+            setIsConnected(true);
+            setDeviceName(usbManager.deviceName);
+
+            await mtpDevice.openSession();
+            const found = await refreshStorages();
+            if (found.length === 0) {
+                throw new Error('No storage found. Unlock your phone, choose "File Transfer" in the USB notification, then connect again.');
+            }
+            setCurrentStorageId(found[0].id);
+            await loadFiles(found[0].id, MTP_ROOT_HANDLE);
+        } catch (err) {
+            // Closing the device chooser without picking anything is not an error.
+            const dismissed = (err as { name?: string }).name === 'NotFoundError';
+            if (!dismissed) {
+                console.error(err);
+                setError(errorMessage(err));
+            }
+            await usbManager.disconnect();
+        } finally {
+            connectingRef.current = false;
+            setIsConnecting(false);
+        }
+    }, [loadFiles, refreshStorages]);
+
+    const connect = useCallback(() => connectDevice(true), [connectDevice]);
+
+    const disconnect = useCallback(async () => {
+        controllersRef.current.forEach(controller => controller.cancel());
+        await mtpDevice.closeSession();
+        await usbManager.disconnect();
+    }, []);
+
+    const onUsbConnected = useEffectEvent(() => setIsConnected(true));
+    const onUsbDisconnected = useEffectEvent(() => {
+        controllersRef.current.forEach(controller => controller.cancel());
+        setIsConnected(false);
+        setDeviceName('');
+        resetBrowserState();
+    });
+    const onDeviceAttached = useEffectEvent(() => {
+        if (!usbManager.isConnected) void connectDevice(false);
+    });
+
+    useEffect(() => {
+        if (!UsbManager.isSupported) return;
+
+        usbManager.on('connected', onUsbConnected);
+        usbManager.on('disconnected', onUsbDisconnected);
+        navigator.usb.addEventListener('connect', onDeviceAttached);
+
+        // Reconnect to a previously authorised device, or resume a connection kept by this tab.
+        const autoConnectTimer = setTimeout(() => void connectDevice(false), 0);
+
+        const thumbnailUrls = thumbnailUrlsRef;
+        return () => {
+            clearTimeout(autoConnectTimer);
+            usbManager.off('connected', onUsbConnected);
+            usbManager.off('disconnected', onUsbDisconnected);
+            navigator.usb.removeEventListener('connect', onDeviceAttached);
+            thumbnailUrls.current.forEach(url => URL.revokeObjectURL(url));
+            thumbnailUrls.current = [];
+        };
+    }, [connectDevice]);
+
+    // ------------------------------------------------------------- navigation
+
+    const openPath = useCallback((stack: PathEntry[]) => {
+        clearSelection();
+        const { storageId } = locationRef.current;
+        if (storageId === null) return;
+        void loadFiles(storageId, stack.at(-1)?.handle ?? MTP_ROOT_HANDLE);
+    }, [clearSelection, loadFiles]);
+
+    const pushPath = useCallback((stack: PathEntry[]) => {
+        setNav(prev => {
+            const stacks = [...prev.stacks.slice(0, prev.index + 1), stack];
+            return { stacks, index: stacks.length - 1 };
+        });
+        openPath(stack);
+    }, [openPath]);
+
+    const navigate = useCallback((folder: MtpObjectInfo) => {
+        if (!isFolder(folder) || currentParentHandle === folder.handle) return;
+        pushPath([...pathStack, { handle: folder.handle, name: folder.filename }]);
+    }, [currentParentHandle, pathStack, pushPath]);
+
+    const navigateUp = useCallback(() => {
+        if (pathStack.length > 0) pushPath(pathStack.slice(0, -1));
+    }, [pathStack, pushPath]);
+
+    /** Jumps to an ancestor in the breadcrumb trail; index 0 is the first folder below the root. */
+    const navigateToPathIndex = useCallback((index: number) => {
+        if (index < pathStack.length - 1) pushPath(pathStack.slice(0, index + 1));
+    }, [pathStack, pushPath]);
+
+    const goHome = useCallback(() => {
+        if (pathStack.length > 0) pushPath([]);
+    }, [pathStack, pushPath]);
+
+    const goBack = useCallback(() => {
+        if (nav.index <= 0) return;
+        setNav({ ...nav, index: nav.index - 1 });
+        openPath(nav.stacks[nav.index - 1]);
+    }, [nav, openPath]);
+
+    const goForward = useCallback(() => {
+        if (nav.index >= nav.stacks.length - 1) return;
+        setNav({ ...nav, index: nav.index + 1 });
+        openPath(nav.stacks[nav.index + 1]);
+    }, [nav, openPath]);
+
+    const selectStorage = useCallback((storageId: number) => {
+        if (storageId === locationRef.current.storageId) return;
+        setCurrentStorageId(storageId);
+        setNav(INITIAL_NAV);
+        clearSelection();
+        void loadFiles(storageId, MTP_ROOT_HANDLE);
+    }, [clearSelection, loadFiles]);
+
+    // -------------------------------------------------------------- transfers
+
+    const patchTransfer = useCallback((id: string, patch: Partial<FileTransfer>) => {
+        setTransfers(prev => prev.map(t => t.id === id ? { ...t, ...patch } : t));
+    }, []);
+
+    /** Registers transfers as pending, each with its own pause/cancel controller. */
+    const addTransfers = useCallback((items: Array<Pick<FileTransfer, 'filename' | 'total' | 'direction'>>) => {
+        const created = items.map((item): FileTransfer => ({
+            ...item,
+            id: crypto.randomUUID(),
+            loaded: 0,
+            status: 'pending',
+            timestamp: Date.now(),
+            speed: 0,
+        }));
+        created.forEach(t => controllersRef.current.set(t.id, new TransferController()));
+        setTransfers(prev => [...created, ...prev]);
+        return created;
+    }, []);
+
+    /** Runs one registered transfer and keeps its status, progress and speed up to date. */
+    const runTransfer = useCallback(async (transfer: FileTransfer, work: TransferWork): Promise<boolean> => {
+        const { id, direction } = transfer;
+        const controller = controllersRef.current.get(id);
+        if (!controller || controller.signal.aborted) {
+            // Cancelled while it was still waiting in the queue.
+            controllersRef.current.delete(id);
+            patchTransfer(id, { status: 'cancelled' });
+            return false;
+        }
+
+        if (direction === 'download') activeDownloadsRef.current++;
+        patchTransfer(id, { status: direction === 'download' ? 'downloading' : 'uploading' });
+
+        let lastLoaded = 0;
+        let lastTime = performance.now();
+        const onProgress: ProgressFn = (loaded, total) => {
+            const now = performance.now();
+            if (controller.resumedAt > lastTime) {
+                // Do not count the time spent paused as transfer time.
+                lastTime = controller.resumedAt;
+                lastLoaded = loaded;
+            }
+            const elapsed = now - lastTime;
+            if (elapsed >= 1000) {
+                patchTransfer(id, { loaded, total, speed: ((loaded - lastLoaded) / elapsed) * 1000 });
+                lastTime = now;
+                lastLoaded = loaded;
+            } else {
+                patchTransfer(id, { loaded, total });
+            }
+        };
+
+        try {
+            await work(onProgress, controller);
+            setTransfers(prev => prev.map(t => t.id === id ? { ...t, status: 'completed', loaded: t.total, speed: 0 } : t));
+            return true;
+        } catch (err) {
+            if (isAbortError(err)) {
+                patchTransfer(id, { status: 'cancelled', speed: 0 });
+            } else {
+                console.error(err);
+                patchTransfer(id, { status: 'error', error: errorMessage(err), speed: 0 });
+            }
+            return false;
+        } finally {
+            controllersRef.current.delete(id);
+            if (direction === 'download') {
+                activeDownloadsRef.current--;
+                void processThumbnailQueue();
+            }
+        }
+    }, [patchTransfer, processThumbnailQueue]);
 
     const pauseTransfer = useCallback((id: string) => {
-        if (transferControlsRef.current[id]) {
-            transferControlsRef.current[id].isPaused = true;
-            setTransfers(prev => prev.map(t => t.id === id ? { ...t, status: 'paused' } : t));
-        }
-    }, []);
+        const controller = controllersRef.current.get(id);
+        if (!controller) return;
+        controller.pause();
+        patchTransfer(id, { status: 'paused', speed: 0 });
+    }, [patchTransfer]);
 
     const resumeTransfer = useCallback((id: string) => {
-        if (transferControlsRef.current[id]) {
-            transferControlsRef.current[id].isPaused = false;
-            if (transferControlsRef.current[id].resume) {
-                transferControlsRef.current[id].resume!();
-                transferControlsRef.current[id].resume = undefined;
-            }
-            setTransfers(prev => prev.map(t => t.id === id ? { ...t, status: 'downloading' } : t));
-        }
+        const controller = controllersRef.current.get(id);
+        if (!controller) return;
+        controller.resume();
+        setTransfers(prev => prev.map(t =>
+            t.id === id ? { ...t, status: t.direction === 'upload' ? 'uploading' : 'downloading' } : t,
+        ));
     }, []);
 
     const cancelTransfer = useCallback((id: string) => {
-        if (transferControlsRef.current[id]) {
-            transferControlsRef.current[id].abortController.abort();
-            // Update the transfer status to 'cancelled' instead of removing it
-            setTransfers(prev => prev.map(t => 
-                t.id === id ? { ...t, status: 'cancelled' as const } : t
-            ));
-            delete transferControlsRef.current[id];
-        }
-    }, []);
+        const controller = controllersRef.current.get(id);
+        if (!controller) return;
+        // The transfer loop notices the abort, cleans up and drops its controller.
+        controller.cancel();
+        patchTransfer(id, { status: 'cancelled', speed: 0 });
+    }, [patchTransfer]);
 
-    const loadFiles = useCallback(async (storageId: number, parentHandle: number) => {
-        setIsLoadingFiles(true);
-        setThumbnails({});
-        loadedThumbnailsRef.current.clear();
-        thumbnailQueueRef.current = []; // Clear pending thumbnails
+    const downloadFile = useCallback(async (file: MtpObjectInfo) => {
+        if (isFolder(file)) return;
 
-        try {
-            const handles = await mtpDevice.getObjectHandles(storageId, parentHandle);
-            const fileInfos = await Promise.all(handles.map(h => mtpDevice.getObjectInfo(h)));
-            setFiles(fileInfos);
-        } catch (err: any) {
-            console.error(err);
-            setError('Failed to load files');
-        } finally {
-            setIsLoadingFiles(false);
-        }
-    }, []);
-
-    const connect = useCallback(async () => {
-        setIsConnecting(true);
-        setError(null);
-        try {
-            if (!usbManager.isConnected) {
-                await mtpDevice.connect();
+        // Open the save dialog first, while the click's user activation is still valid.
+        let target: FileSystemFileHandle | null = null;
+        if (window.showSaveFilePicker) {
+            try {
+                target = await window.showSaveFilePicker({ suggestedName: file.filename });
+            } catch (err) {
+                if (isAbortError(err)) return; // the user closed the dialog
+                target = null; // e.g. activation expired: fall back to an in-memory download
             }
-            await mtpDevice.openSession();
-
-            const storageIds = await mtpDevice.getStorageIds();
-            if (storageIds.length > 0) {
-                setCurrentStorageId(storageIds[0]);
-                await loadFiles(storageIds[0], 0xFFFFFFFF);
-            }
-        } catch (err: any) {
-            console.error(err);
-            setError(err.message || 'Failed to connect');
-        } finally {
-            setIsConnecting(false);
         }
-    }, [loadFiles]);
 
-    const navigate = useCallback(async (folder: MtpObjectInfo) => {
-        if (folder.format !== MtpObjectFormat.Association) return;
-        if (currentStorageId === null) return;
-        if (currentParentHandle === folder.handle) return;
+        const [transfer] = addTransfers([{ filename: file.filename, total: file.compressedSize, direction: 'download' }]);
+        await runTransfer(transfer, async (onProgress, control) => {
+            if (!target) return saveViaBlob(file, onProgress, control);
+            // Only clean up files this download created; an existing file the user chose to
+            // replace keeps its old contents when the download fails.
+            const createdEmpty = (await target.getFile()).size === 0;
+            await saveToHandle(file, target, onProgress, control, async () => {
+                if (createdEmpty) await target.remove?.();
+            });
+        });
+    }, [addTransfers, runTransfer]);
 
+    const downloadMultiple = useCallback(async (handles: number[]) => {
+        const selected = handles
+            .map(handle => files.find(f => f.handle === handle))
+            .filter((file): file is MtpObjectInfo => file !== undefined);
+        if (selected.length === 0) return;
+
+        const storageId = locationRef.current.storageId;
+        if (storageId === null) return;
+
+        if (!window.showDirectoryPicker) {
+            // Without a directory picker, save plain files one by one; folders cannot be recreated.
+            const plainFiles = selected.filter(file => !isFolder(file));
+            if (plainFiles.length < selected.length) {
+                setError('This browser cannot download folders. Open the folder and download its files instead.');
+            }
+            const queued = addTransfers(plainFiles.map(file => ({ filename: file.filename, total: file.compressedSize, direction: 'download' as const })));
+            for (const [i, file] of plainFiles.entries()) {
+                await runTransfer(queued[i], (onProgress, control) => saveViaBlob(file, onProgress, control));
+            }
+            return;
+        }
+
+        let root: FileSystemDirectoryHandle;
         try {
-            const newPath = [...pathStack, { handle: folder.handle, name: folder.filename }];
+            root = await window.showDirectoryPicker({ mode: 'readwrite' });
+        } catch (err) {
+            if (isAbortError(err)) return; // the user closed the dialog
+            setError('Cannot access the selected folder. Try creating a new folder inside it and selecting that one instead.');
+            return;
+        }
 
-            // Update history: remove forward history and push new state
-            const newHistory = history.slice(0, historyIndex + 1);
-            newHistory.push(newPath);
-
-            setHistory(newHistory);
-            setHistoryIndex(newHistory.length - 1);
-            setPathStack(newPath);
-            setCurrentParentHandle(folder.handle);
-            await loadFiles(currentStorageId, folder.handle);
+        // Recreate the folder structure locally and collect every file to download.
+        const jobs: Array<{ file: MtpObjectInfo; dir: FileSystemDirectoryHandle }> = [];
+        const collect = async (items: MtpObjectInfo[], dir: FileSystemDirectoryHandle) => {
+            for (const item of items) {
+                if (isFolder(item)) {
+                    const subDir = await dir.getDirectoryHandle(item.filename, { create: true });
+                    await collect(await mtpDevice.listObjects(storageId, item.handle), subDir);
+                } else {
+                    jobs.push({ file: item, dir });
+                }
+            }
+        };
+        try {
+            await collect(selected, root);
         } catch (err) {
             console.error(err);
-        }
-    }, [currentStorageId, loadFiles, currentParentHandle, pathStack, history, historyIndex]);
-
-    const navigateUp = useCallback(async () => {
-        if (pathStack.length === 0) return;
-        if (currentStorageId === null) return;
-
-        const newStack = pathStack.slice(0, -1);
-        const newParent = newStack.length > 0 ? newStack[newStack.length - 1].handle : 0xFFFFFFFF;
-
-        // Treat as a new navigation state
-        const newHistory = history.slice(0, historyIndex + 1);
-        newHistory.push(newStack);
-
-        setHistory(newHistory);
-        setHistoryIndex(newHistory.length - 1);
-        setPathStack(newStack);
-        setCurrentParentHandle(newParent);
-        await loadFiles(currentStorageId, newParent);
-    }, [pathStack, currentStorageId, loadFiles, history, historyIndex]);
-
-    const goBack = useCallback(async () => {
-        if (historyIndex <= 0) return;
-        if (currentStorageId === null) return;
-
-        const newIndex = historyIndex - 1;
-        const newStack = history[newIndex];
-        const newParent = newStack.length > 0 ? newStack[newStack.length - 1].handle : 0xFFFFFFFF;
-
-        setHistoryIndex(newIndex);
-        setPathStack(newStack);
-        setCurrentParentHandle(newParent);
-        await loadFiles(currentStorageId, newParent);
-    }, [history, historyIndex, currentStorageId, loadFiles]);
-
-    const goForward = useCallback(async () => {
-        if (historyIndex >= history.length - 1) return;
-        if (currentStorageId === null) return;
-
-        const newIndex = historyIndex + 1;
-        const newStack = history[newIndex];
-        const newParent = newStack.length > 0 ? newStack[newStack.length - 1].handle : 0xFFFFFFFF;
-
-        setHistoryIndex(newIndex);
-        setPathStack(newStack);
-        setCurrentParentHandle(newParent);
-        await loadFiles(currentStorageId, newParent);
-    }, [history, historyIndex, currentStorageId, loadFiles]);
-
-    const goHome = useCallback(async () => {
-        if (currentStorageId === null) return;
-
-        const newStack: { handle: number, name: string }[] = [];
-        const newHistory = history.slice(0, historyIndex + 1);
-        newHistory.push(newStack);
-
-        setHistory(newHistory);
-        setHistoryIndex(newHistory.length - 1);
-        setPathStack(newStack);
-        setCurrentParentHandle(0xFFFFFFFF);
-        await loadFiles(currentStorageId, 0xFFFFFFFF);
-    }, [currentStorageId, loadFiles, history, historyIndex]);
-
-    // Clear queue when search or sort changes to prioritize new visible items
-    useEffect(() => {
-        // Remove queued items from the "loaded" set so they can be re-requested if still visible
-        thumbnailQueueRef.current.forEach(file => {
-            loadedThumbnailsRef.current.delete(file.handle);
-        });
-        thumbnailQueueRef.current = [];
-        isProcessingQueueRef.current = false;
-    }, [searchQuery, sortBy, sortOrder]);
-
-    const loadThumbnail = useCallback((file: MtpObjectInfo) => {
-        if (loadedThumbnailsRef.current.has(file.handle)) return;
-
-        // Debug logging for video files
-        const isVideo = file.format === MtpObjectFormat.MPEG || file.format === MtpObjectFormat.AVI || file.format === MtpObjectFormat.WMV || file.format === MtpObjectFormat.MP4;
-        if (isVideo) {
-            console.log(`Queueing thumbnail for video: ${file.filename}, format: ${file.format.toString(16)}, thumbSize: ${file.thumbCompressedSize}`);
+            setError(`Could not prepare the download: ${errorMessage(err)}`);
+            return;
         }
 
-        if (file.thumbCompressedSize === 0) {
-            // For videos, sometimes the size is reported as 0 but a thumbnail might still exist or be generatable
-            if (!isVideo) return;
-            console.log(`Attempting to load video thumbnail despite size 0: ${file.filename}`);
+        const queued = addTransfers(jobs.map(({ file }) => ({ filename: file.filename, total: file.compressedSize, direction: 'download' as const })));
+        for (const [i, { file, dir }] of jobs.entries()) {
+            await runTransfer(queued[i], async (onProgress, control) => {
+                // Never overwrite a file that already exists in the chosen folder.
+                const name = await uniqueFileName(dir, file.filename);
+                const target = await dir.getFileHandle(name, { create: true });
+                await saveToHandle(file, target, onProgress, control, () => dir.removeEntry(name));
+            });
         }
+    }, [files, addTransfers, runTransfer]);
 
-        loadedThumbnailsRef.current.add(file.handle);
-        thumbnailQueueRef.current.push(file);
-        processThumbnailQueue();
-    }, [processThumbnailQueue, searchQuery, sortBy, sortOrder]);
+    const uploadFiles = useCallback(async (input: FileList | UploadEntry[]) => {
+        const { storageId, parent } = locationRef.current;
+        if (storageId === null) return;
 
-    const downloadFile = useCallback(async (file: MtpObjectInfo, skipFilePicker: boolean = false, existingTransferId?: string) => {
-        // IMPORTANT: Call showSaveFilePicker immediately while we still have the user gesture context
-        // This must happen before any async operations or state updates
-        // Skip the picker for bulk downloads to avoid showing it for every file
-        let fileHandle: FileSystemFileHandle | null = null;
-        // @ts-ignore
-        if (!skipFilePicker && window.showSaveFilePicker) {
-            try {
-                // @ts-ignore
-                fileHandle = await window.showSaveFilePicker({
-                    suggestedName: file.filename,
-                });
-            } catch (err: any) {
-                if (err.name === 'AbortError') {
-                    // User cancelled save dialog - exit early
-                    return;
+        const entries = Array.isArray(input) ? input : entriesFromFileList(input);
+        if (entries.length === 0) return;
+
+        const queued = addTransfers(entries.map(({ file }) => ({ filename: file.name, total: file.size, direction: 'upload' as const })));
+
+        // Resolve each folder path once, reusing folders that already exist on the device.
+        const folderHandles = new Map<string, Promise<number>>([['', Promise.resolve(parent)]]);
+        const createdFolders = new Set<number>();
+        const ensureFolder = (path: string): Promise<number> => {
+            const known = folderHandles.get(path);
+            if (known) return known;
+
+            const slash = path.lastIndexOf('/');
+            const parentPath = slash === -1 ? '' : path.slice(0, slash);
+            const name = path.slice(slash + 1);
+            const resolved = (async () => {
+                const parentHandle = await ensureFolder(parentPath);
+                if (!createdFolders.has(parentHandle)) {
+                    const siblings = await mtpDevice.listObjects(storageId, parentHandle);
+                    const existing = siblings.find(item => isFolder(item) && item.filename === name);
+                    if (existing) return existing.handle;
                 }
-                // If showSaveFilePicker fails for other reasons, fall back to memory download
-                fileHandle = null;
-            }
-        }
-
-        const transferId = existingTransferId || Math.random().toString(36).substring(7);
-        
-        // Only create a new transfer entry if one doesn't already exist
-        if (!existingTransferId) {
-            const newTransfer: FileTransfer = {
-                id: transferId,
-                filename: file.filename,
-                loaded: 0,
-                total: file.compressedSize,
-                status: 'pending',
-                timestamp: Date.now(),
-                speed: 0,
-                direction: 'download'
-            };
-
-            setTransfers(prev => [newTransfer, ...prev]);
-        }
-
-        // Only create abort controller if it doesn't already exist (for bulk downloads)
-        if (!transferControlsRef.current[transferId]) {
-            transferControlsRef.current[transferId] = {
-                abortController: new AbortController(),
-                isPaused: false
-            };
-        }
-        
-        const abortController = transferControlsRef.current[transferId].abortController;
-
-        let lastLoaded = 0;
-        let lastTime = Date.now();
-
-        try {
-            setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'downloading' } : t));
-
-            const pauseCheck = async () => {
-                if (transferControlsRef.current[transferId]?.isPaused) {
-                    await new Promise<void>(resolve => {
-                        if (transferControlsRef.current[transferId]) {
-                            transferControlsRef.current[transferId].resume = resolve;
-                        }
-                    });
-                    lastTime = Date.now();
-                }
-            };
-
-            const onProgress = (loaded: number, total: number) => {
-                const now = Date.now();
-                const timeDiff = now - lastTime;
-
-                if (timeDiff >= 1000) {
-                    const bytesDiff = loaded - lastLoaded;
-                    const speed = (bytesDiff / timeDiff) * 1000;
-
-                    setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, loaded, total, speed } : t));
-
-                    lastTime = now;
-                    lastLoaded = loaded;
-                } else {
-                    setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, loaded, total } : t));
-                }
-            };
-
-            // Use File System Access API if we got a file handle
-            if (fileHandle) {
-                try {
-                    const writable = await fileHandle.createWritable();
-                    const writer = writable.getWriter();
-
-                    try {
-                        await mtpDevice.readLargeFile(
-                            file.handle,
-                            file.compressedSize,
-                            writer,
-                            onProgress,
-                            {
-                                signal: abortController.signal,
-                                pause: pauseCheck
-                            }
-                        );
-
-                        writer.releaseLock();
-                        await writable.close();
-                    } catch (streamErr: any) {
-                        // If streaming fails, close the writer and fall back to memory download
-                        console.warn('Streaming download failed, falling back to memory download:', streamErr);
-                        try {
-                            writer.releaseLock();
-                            await writable.close();
-                        } catch (e) { /* ignore cleanup errors */ }
-
-                        // Fall back to memory-based download
-                        const data = await mtpDevice.readFile(
-                            file.handle,
-                            onProgress,
-                            {
-                                signal: abortController.signal,
-                                pause: pauseCheck
-                            }
-                        );
-
-                        const blob = new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = file.filename;
-                        a.style.display = 'none';
-                        document.body.appendChild(a);
-                        a.click();
-                        setTimeout(() => {
-                            document.body.removeChild(a);
-                            URL.revokeObjectURL(url);
-                        }, 100);
-                    }
-                } catch (writeErr: any) {
-                    // If creating writable fails, fall back to memory download
-                    console.warn('Failed to create writable, falling back to memory download:', writeErr);
-                    const data = await mtpDevice.readFile(
-                        file.handle,
-                        onProgress,
-                        {
-                            signal: abortController.signal,
-                            pause: pauseCheck
-                        }
-                    );
-
-                    const blob = new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = file.filename;
-                    a.style.display = 'none';
-                    document.body.appendChild(a);
-                    a.click();
-                    setTimeout(() => {
-                        document.body.removeChild(a);
-                        URL.revokeObjectURL(url);
-                    }, 100);
-                }
-            } else {
-                // Fallback to memory buffer (when File System Access API is not available or failed)
-                const data = await mtpDevice.readFile(
-                    file.handle,
-                    onProgress,
-                    {
-                        signal: abortController.signal,
-                        pause: pauseCheck
-                    }
-                );
-
-                const blob = new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = file.filename;
-                a.style.display = 'none';
-                document.body.appendChild(a);
-                
-                // Trigger download - use both click() and a small delay to ensure browser processes it
-                a.click();
-                
-                // Keep the element and URL alive briefly to ensure download starts
-                // Then clean up after a short delay
-                setTimeout(() => {
-                    document.body.removeChild(a);
-                    URL.revokeObjectURL(url);
-                }, 100);
-            }
-
-            setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'completed', loaded: t.total, speed: 0 } : t));
-        } catch (err: any) {
-            console.error(err);
-            if (err.message === 'Aborted' || err.message === 'Transfer aborted' || err.name === 'AbortError') {
-                setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'cancelled' } : t));
-            } else if (err.name === 'RangeError' && err.message.includes('Array buffer allocation failed')) {
-                // Handle buffer allocation failure (likely due to cancellation)
-                setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'cancelled' } : t));
-            } else {
-                setError(`Download failed: ${err.message}`);
-                setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'error', error: err.message, speed: 0 } : t));
-            }
-        } finally {
-            delete transferControlsRef.current[transferId];
-        }
-    }, [mtpDevice, setTransfers, setError]);
-
-    const uploadFiles = useCallback(async (fileList: FileList) => {
-        if (currentStorageId === null) return;
-
-        const filesToUpload = Array.from(fileList);
-        const folderHandles: Record<string, number> = {
-            "": currentParentHandle
+                const handle = await mtpDevice.createFolder(name, parentHandle, storageId);
+                createdFolders.add(handle);
+                return handle;
+            })();
+            // Rejections are reported by every upload that awaits this folder.
+            resolved.catch(() => { });
+            folderHandles.set(path, resolved);
+            return resolved;
         };
 
-        for (const file of filesToUpload) {
-            const transferId = Math.random().toString(36).substring(7);
-            const newTransfer: FileTransfer = {
-                id: transferId,
-                filename: file.name,
-                loaded: 0,
-                total: file.size,
-                status: 'pending',
-                timestamp: Date.now(),
-                speed: 0,
-                direction: 'upload'
-            };
-
-            setTransfers(prev => [newTransfer, ...prev]);
-
-            const abortController = new AbortController();
-            transferControlsRef.current[transferId] = {
-                abortController,
-                isPaused: false
-            };
-
-            let lastLoaded = 0;
-            let lastTime = Date.now();
-
-            try {
-                setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'uploading' } : t));
-
-                const pauseCheck = async () => {
-                    if (transferControlsRef.current[transferId]?.isPaused) {
-                        await new Promise<void>(resolve => {
-                            if (transferControlsRef.current[transferId]) {
-                                transferControlsRef.current[transferId].resume = resolve;
-                            }
-                        });
-                        lastTime = Date.now();
-                    }
-                };
-
-                let parent = currentParentHandle;
-                const relativePath = file.webkitRelativePath;
-
-                if (relativePath) {
-                    const parts = relativePath.split('/');
-                    let currentPath = "";
-                    for (let i = 0; i < parts.length - 1; i++) {
-                        const folderName = parts[i];
-                        const parentPath = currentPath;
-                        currentPath = currentPath ? `${currentPath}/${folderName}` : folderName;
-
-                        if (!folderHandles[currentPath]) {
-                            const parentH = folderHandles[parentPath] || currentParentHandle;
-                            try {
-                                const newHandle = await mtpDevice.createFolder(folderName, parentH, currentStorageId);
-                                folderHandles[currentPath] = newHandle;
-                            } catch (e) {
-                                console.error(`Failed to create folder ${folderName}`, e);
-                            }
-                        }
-                    }
-
-                    const fileParentPath = parts.slice(0, -1).join('/');
-                    if (folderHandles[fileParentPath]) {
-                        parent = folderHandles[fileParentPath];
-                    }
-                }
-
-                await mtpDevice.uploadFile(
-                    file,
-                    parent,
-                    currentStorageId,
-                    (sent, total) => {
-                        const now = Date.now();
-                        const timeDiff = now - lastTime;
-
-                        if (timeDiff >= 1000) {
-                            const bytesDiff = sent - lastLoaded;
-                            const speed = (bytesDiff / timeDiff) * 1000;
-
-                            setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, loaded: sent, total, speed } : t));
-
-                            lastTime = now;
-                            lastLoaded = sent;
-                        } else {
-                            setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, loaded: sent, total } : t));
-                        }
-                    },
-                    {
-                        signal: abortController.signal,
-                        pause: pauseCheck
-                    }
-                );
-
-                setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'completed', loaded: t.total, speed: 0 } : t));
-            } catch (err: any) {
-                console.error(err);
-                if (err.message === 'Aborted' || err.name === 'AbortError') {
-                    setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'cancelled' } : t));
-                } else {
-                    setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'error', error: err.message, speed: 0 } : t));
-                }
-            } finally {
-                delete transferControlsRef.current[transferId];
-            }
+        for (const [i, { file, relativePath }] of entries.entries()) {
+            await runTransfer(queued[i], async (onProgress, control) => {
+                const folderPath = relativePath.split('/').slice(0, -1).join('/');
+                const destination = await ensureFolder(folderPath);
+                const modified = file.lastModified ? new Date(file.lastModified) : new Date();
+                await mtpDevice.uploadFile(file, file.name, destination, storageId, onProgress, control, modified);
+            });
         }
 
-        await loadFiles(currentStorageId, currentParentHandle);
-    }, [currentStorageId, currentParentHandle, loadFiles]);
+        // Show the new files, unless the user has moved on to another folder meanwhile.
+        const now = locationRef.current;
+        if (now.storageId === storageId && now.parent === parent) await refresh();
+        void refreshStorages().catch(() => { });
+    }, [addTransfers, runTransfer, refresh, refreshStorages]);
 
-    const filteredFiles = useMemo(() => files
-        .filter(f => f.filename.toLowerCase().includes(searchQuery.toLowerCase()))
-        .sort((a, b) => {
-            const aIsFolder = a.format === MtpObjectFormat.Association;
-            const bIsFolder = b.format === MtpObjectFormat.Association;
+    // ------------------------------------------------------- sorting, selection
 
-            if (aIsFolder && !bIsFolder) return -1;
-            if (!aIsFolder && bIsFolder) return 1;
+    const filteredFiles = useMemo(() => {
+        const query = searchQuery.toLowerCase();
+        return files
+            .filter(f => f.filename.toLowerCase().includes(query))
+            .sort((a, b) => {
+                const aIsFolder = isFolder(a);
+                const bIsFolder = isFolder(b);
+                if (aIsFolder !== bIsFolder) return aIsFolder ? -1 : 1;
 
-            let comparison = 0;
-            switch (sortBy) {
-                case 'name':
-                    comparison = a.filename.localeCompare(b.filename);
-                    break;
-                case 'size':
-                    comparison = b.compressedSize - a.compressedSize;
-                    break;
-                case 'date':
-                    comparison = b.dateModified.localeCompare(a.dateModified);
-                    break;
-            }
-
-            return sortOrder === 'asc' ? comparison : -comparison;
-        }), [files, searchQuery, sortBy, sortOrder]);
+                let comparison = 0;
+                switch (sortBy) {
+                    case 'name':
+                        comparison = a.filename.localeCompare(b.filename, undefined, { numeric: true });
+                        break;
+                    case 'size':
+                        comparison = a.compressedSize - b.compressedSize;
+                        break;
+                    case 'date':
+                        comparison = a.dateModified.localeCompare(b.dateModified);
+                        break;
+                }
+                return sortOrder === 'asc' ? comparison : -comparison;
+            });
+    }, [files, searchQuery, sortBy, sortOrder]);
 
     const toggleFileSelection = useCallback((handle: number, index: number, event?: React.MouseEvent) => {
         if (event?.shiftKey && lastSelectedIndex !== null) {
@@ -676,19 +662,13 @@ export function useMtp() {
             const end = Math.max(lastSelectedIndex, index);
             const newSelection = new Set(selectedFiles);
             for (let i = start; i <= end; i++) {
-                if (filteredFiles[i]) {
-                    newSelection.add(filteredFiles[i].handle);
-                }
+                if (filteredFiles[i]) newSelection.add(filteredFiles[i].handle);
             }
             setSelectedFiles(newSelection);
         } else if (event?.ctrlKey || event?.metaKey) {
             // Ctrl/Cmd selection: toggle single item
             const newSelection = new Set(selectedFiles);
-            if (newSelection.has(handle)) {
-                newSelection.delete(handle);
-            } else {
-                newSelection.add(handle);
-            }
+            if (!newSelection.delete(handle)) newSelection.add(handle);
             setSelectedFiles(newSelection);
             setLastSelectedIndex(index);
         } else {
@@ -698,212 +678,93 @@ export function useMtp() {
         }
     }, [selectedFiles, lastSelectedIndex, filteredFiles]);
 
-    const clearSelection = useCallback(() => {
-        setSelectedFiles(new Set());
-        setLastSelectedIndex(null);
+    const setSelection = useCallback((handles: number[]) => {
+        setSelectedFiles(new Set(handles));
     }, []);
 
     const selectAll = useCallback(() => {
         setSelectedFiles(new Set(filteredFiles.map(f => f.handle)));
     }, [filteredFiles]);
 
-    const deleteSelected = useCallback(async () => {
-        if (currentStorageId === null) return;
-        
-        const handles = Array.from(selectedFiles);
-        if (handles.length === 0) return;
+    // -------------------------------------------------------------- mutations
 
-        try {
-            for (const handle of handles) {
-                await mtpDevice.deleteObject(handle);
+    /** Applies `action` to each handle, then reloads the folder and reports any failures. */
+    const mutate = useCallback(async (handles: number[], verb: string, action: (handle: number, storageId: number) => Promise<unknown>) => {
+        const { storageId } = locationRef.current;
+        if (storageId === null || handles.length === 0) return;
+
+        const failures: string[] = [];
+        for (const handle of handles) {
+            try {
+                await action(handle, storageId);
+            } catch (err) {
+                console.error(err);
+                failures.push(errorMessage(err));
             }
-            clearSelection();
-            await loadFiles(currentStorageId, currentParentHandle);
-        } catch (err: any) {
-            console.error(err);
-            setError(`Failed to delete: ${err.message}`);
         }
-    }, [selectedFiles, currentStorageId, currentParentHandle, loadFiles, clearSelection]);
+        if (failures.length > 0) {
+            const count = handles.length > 1 ? ` ${failures.length} of ${handles.length} items` : '';
+            setError(`Failed to ${verb}${count}: ${failures[0]}`);
+        }
+        clearSelection();
+        await refresh();
+    }, [clearSelection, refresh]);
 
-    const renameFile = useCallback(async (handle: number, newName: string) => {
-        if (currentStorageId === null) return;
-        
-        try {
-            await mtpDevice.renameObject(handle, newName);
-            await loadFiles(currentStorageId, currentParentHandle);
-        } catch (err: any) {
-            console.error(err);
-            setError(`Failed to rename: ${err.message}`);
-        }
-    }, [currentStorageId, currentParentHandle, loadFiles]);
+    const deleteFiles = useCallback(async (handles: number[]) => {
+        await mutate(handles, 'delete', handle => mtpDevice.deleteObject(handle));
+        void refreshStorages().catch(() => { });
+    }, [mutate, refreshStorages]);
 
-    const moveFiles = useCallback(async (handles: number[], targetParentHandle: number) => {
-        if (currentStorageId === null) return;
-        
-        try {
-            for (const handle of handles) {
-                await mtpDevice.moveObject(handle, currentStorageId, targetParentHandle);
-            }
-            clearSelection();
-            await loadFiles(currentStorageId, currentParentHandle);
-        } catch (err: any) {
-            console.error(err);
-            setError(`Failed to move: ${err.message}`);
-        }
-    }, [currentStorageId, currentParentHandle, loadFiles, clearSelection]);
+    const deleteSelected = useCallback(() => deleteFiles(Array.from(selectedFiles)), [deleteFiles, selectedFiles]);
 
-    const copyFiles = useCallback(async (handles: number[], targetParentHandle: number) => {
-        if (currentStorageId === null) return;
-        
-        try {
-            for (const handle of handles) {
-                await mtpDevice.copyObject(handle, currentStorageId, targetParentHandle);
-            }
-            clearSelection();
-            await loadFiles(currentStorageId, currentParentHandle);
-        } catch (err: any) {
-            console.error(err);
-            setError(`Failed to copy: ${err.message}`);
-        }
-    }, [currentStorageId, currentParentHandle, loadFiles, clearSelection]);
+    const renameFile = useCallback((handle: number, newName: string) =>
+        mutate([handle], 'rename', h => mtpDevice.renameObject(h, newName.trim())), [mutate]);
+
+    const moveFiles = useCallback((handles: number[], targetParentHandle: number) =>
+        mutate(
+            // A folder cannot be moved into itself.
+            handles.filter(handle => handle !== targetParentHandle),
+            'move',
+            (handle, storageId) => mtpDevice.moveObject(handle, storageId, targetParentHandle),
+        ), [mutate]);
+
+    const copyFiles = useCallback((handles: number[], targetParentHandle: number) =>
+        mutate(handles, 'copy', (handle, storageId) => mtpDevice.copyObject(handle, storageId, targetParentHandle)), [mutate]);
 
     const createNewFolder = useCallback(async (name: string) => {
-        if (currentStorageId === null) return;
-        
+        const { storageId, parent } = locationRef.current;
+        if (storageId === null) return;
         try {
-            await mtpDevice.createFolder(name, currentParentHandle, currentStorageId);
-            await loadFiles(currentStorageId, currentParentHandle);
-        } catch (err: any) {
+            await mtpDevice.createFolder(name.trim(), parent, storageId);
+        } catch (err) {
             console.error(err);
-            setError(`Failed to create folder: ${err.message}`);
+            setError(`Failed to create folder: ${errorMessage(err)}`);
         }
-    }, [currentStorageId, currentParentHandle, loadFiles]);
+        await refresh();
+    }, [refresh]);
 
-    const downloadMultiple = useCallback(async (handles: number[]) => {
-        const filesToDownload = handles
-            .map(handle => files.find(f => f.handle === handle))
-            .filter((file): file is MtpObjectInfo => file !== undefined && file.format !== MtpObjectFormat.Association);
-
-        if (filesToDownload.length === 0) return;
-
-        // Try directory picker once - if it fails, just use individual downloads
-        let directoryHandle: FileSystemDirectoryHandle | null = null;
-        // @ts-ignore
-        if (window.showDirectoryPicker) {
-            try {
-                // @ts-ignore
-                directoryHandle = await window.showDirectoryPicker();
-            } catch (err: any) {
-                if (err.name === 'AbortError') {
-                    return; // User cancelled
-                }
-                // Note: Browser shows its own native error dialog first (we can't prevent this),
-                // but we immediately show our more helpful message with a workaround suggestion.
-                // This covers system files errors, permission errors, and any other access issues.
-                setError('Cannot access the selected directory. Try creating a new folder inside it and selecting that folder instead. Files will download to your default Downloads folder.');
-                directoryHandle = null;
-            }
-        }
-
-        // If directory picker failed or not available, use individual downloads
-        if (!directoryHandle) {
-            for (const file of filesToDownload) {
-                await downloadFile(file, true);
-            }
-            return;
-        }
-
-        // Create all transfer entries upfront
-        const transfers: FileTransfer[] = filesToDownload.map(file => ({
-            id: Math.random().toString(36).substring(7),
-            filename: file.filename,
-            loaded: 0,
-            total: file.compressedSize,
-            status: 'pending' as const,
-            timestamp: Date.now(),
-            speed: 0,
-            direction: 'download' as const
-        }));
-
-        setTransfers(prev => [...transfers, ...prev]);
-
-        // Download all files to the selected directory
-        for (let i = 0; i < filesToDownload.length; i++) {
-            const file = filesToDownload[i];
-            const transferId = transfers[i].id;
-            const abortController = new AbortController();
-            transferControlsRef.current[transferId] = { abortController, isPaused: false };
-
-            let lastLoaded = 0;
-            let lastTime = Date.now();
-
-            try {
-                setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'downloading' } : t));
-
-                const onProgress = (loaded: number, total: number) => {
-                    const now = Date.now();
-                    if (now - lastTime >= 1000) {
-                        const speed = ((loaded - lastLoaded) / (now - lastTime)) * 1000;
-                        setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, loaded, total, speed } : t));
-                        lastTime = now;
-                        lastLoaded = loaded;
-                    } else {
-                        setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, loaded, total } : t));
-                    }
-                };
-
-                const fileHandle = await directoryHandle.getFileHandle(file.filename, { create: true });
-                const writable = await fileHandle.createWritable();
-                const writer = writable.getWriter();
-
-                try {
-                    await mtpDevice.readLargeFile(file.handle, file.compressedSize, writer, onProgress, {
-                        signal: abortController.signal
-                    });
-                    writer.releaseLock();
-                    await writable.close();
-                } catch (err: any) {
-                    // Fallback to memory if streaming fails
-                    writer.releaseLock();
-                    await writable.close();
-                    const data = await mtpDevice.readFile(file.handle, onProgress, { signal: abortController.signal });
-                    const fileHandle2 = await directoryHandle.getFileHandle(file.filename, { create: true });
-                    const writable2 = await fileHandle2.createWritable();
-                    // Ensure data is properly typed for write() - create a new ArrayBuffer
-                    const buffer = new Uint8Array(data).buffer;
-                    await writable2.write(buffer);
-                    await writable2.close();
-                }
-
-                setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'completed', loaded: t.total, speed: 0 } : t));
-            } catch (err: any) {
-                if (err.name === 'AbortError') {
-                    setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'cancelled' } : t));
-                } else {
-                    setTransfers(prev => prev.map(t => t.id === transferId ? { ...t, status: 'error', error: err.message, speed: 0 } : t));
-                }
-            } finally {
-                delete transferControlsRef.current[transferId];
-            }
-        }
-    }, [files, downloadFile]);
-
-    const canGoBack = historyIndex > 0;
-    const canGoForward = historyIndex < history.length - 1;
+    // A paused upload sits in the middle of an MTP transaction, so the device can do nothing else.
+    const isDeviceHeldByPausedUpload = transfers.some(t => t.direction === 'upload' && t.status === 'paused');
 
     return {
+        isSupported,
         isConnected,
         isConnecting,
         isLoadingFiles,
+        loadProgress,
+        deviceName,
         files: filteredFiles,
         connect,
+        disconnect,
         navigate,
         navigateUp,
+        navigateToPathIndex,
         downloadFile,
         uploadFiles,
         loadThumbnail,
         thumbnails,
         error,
+        clearError,
         currentPath: pathStack,
         searchQuery,
         setSearchQuery,
@@ -917,23 +778,28 @@ export function useMtp() {
         goBack,
         goForward,
         goHome,
-        canGoBack,
-        canGoForward,
+        canGoBack: nav.index > 0,
+        canGoForward: nav.index < nav.stacks.length - 1,
         pauseTransfer,
         resumeTransfer,
         cancelTransfer,
+        isDeviceHeldByPausedUpload,
         selectedFiles,
         toggleFileSelection,
+        setSelection,
         clearSelection,
         selectAll,
         deleteSelected,
+        deleteFiles,
         renameFile,
         moveFiles,
         copyFiles,
         createNewFolder,
         downloadMultiple,
+        storages,
         currentStorageId,
+        selectStorage,
         currentParentHandle,
-        loadFiles
+        refresh,
     };
 }
