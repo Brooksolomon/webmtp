@@ -1,20 +1,17 @@
 'use client';
 
-import { useMtp, FileTransfer } from '@/hooks/use-mtp';
-import { MtpObjectInfo, mtpDevice } from '@/lib/mtp/mtp-device';
-import { formatMtpDate } from '@/utils/format';
-import { MtpObjectFormat } from '@/lib/mtp/constants';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import Link from 'next/link';
 import clsx from 'clsx';
-import { useEffect, useRef, useState, memo, useCallback } from 'react';
 import {
-  Usb,
   ChevronLeft,
   ChevronRight,
-  Home as HomeIcon,
+  ChevronDown,
+  CornerLeftUp,
   HardDrive,
   Download,
   Trash2,
-  Edit2,
+  Pencil,
   X,
   FolderPlus,
   Upload,
@@ -23,357 +20,471 @@ import {
   List,
   ArrowUp,
   ArrowDown,
-  Smartphone,
   Loader2,
   AlertCircle,
-  ArrowLeft,
-  Folder,
+  FolderOpen,
   FolderInput,
-  Check,
-  Play,
-  Pause,
-  Image as ImageIcon,
-  Film,
-  File as FileIcon
+  CheckSquare,
+  Unplug,
+  RefreshCw,
+  FolderUp,
 } from 'lucide-react';
+import { useMtp } from '@/hooks/use-mtp';
+import { MtpObjectInfo } from '@/lib/mtp/mtp-device';
+import { MtpObjectFormat } from '@/lib/mtp/constants';
 import { FileItem } from '@/components/FileItem';
 import { TransferBubble } from '@/components/TransferBubble';
-import { formatBytes } from '@/utils/format';
+import { TransferScene } from '@/components/orbit/TransferScene';
+import { formatBytes, formatMtpDate } from '@/utils/format';
+import { entriesFromDrop } from '@/utils/drop';
+
+const isFolder = (file: MtpObjectInfo) => file.format === MtpObjectFormat.Association;
+
+/** True when the event comes from a field the user is typing in. */
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
+}
+
+const iconButton = 'grid size-8 place-items-center rounded-full text-approach-dim transition-colors hover:bg-void-raised hover:text-approach disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-approach-dim';
+const toolButton = 'inline-flex h-9 items-center gap-2 rounded-full border border-horizon px-4 text-[0.8125rem] text-approach-dim transition-colors hover:border-approach-faint hover:text-approach';
+const segment = 'inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs transition-colors';
+const menuItem = 'flex w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm text-approach-dim hover:bg-horizon/70 hover:text-approach';
+const dialogButton = 'inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-full text-sm transition-colors';
+
+function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-void/70 p-4 backdrop-blur-[2px]" onClick={onClose}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className={clsx('panel-orbit !bg-void-raised w-full p-6 shadow-[0_30px_80px_-30px_rgba(0,0,0,0.95)] animate-in fade-in zoom-in-95 duration-200', wide ? 'max-w-lg' : 'max-w-md')}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-5 flex items-start justify-between gap-4">
+          <h2 className="font-display text-xl font-light text-approach">{title}</h2>
+          <button onClick={onClose} className={iconButton} aria-label="Close">
+            <X className="size-4" />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function NameDialog({ title, initialName, placeholder, confirmLabel, onSubmit, onClose }: {
+  title: string;
+  initialName: string;
+  placeholder: string;
+  confirmLabel: string;
+  onSubmit: (name: string) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(initialName);
+  const trimmed = name.trim();
+  // MTP names are single path components.
+  const hasSlash = /[\\/]/.test(trimmed);
+  const isValid = trimmed.length > 0 && !hasSlash;
+
+  return (
+    <Modal title={title} onClose={onClose}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!isValid) return;
+          onSubmit(trimmed);
+          onClose();
+        }}
+      >
+        <input
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="h-11 w-full rounded-lg border border-horizon bg-void px-4 text-approach outline-none transition-colors focus:border-ring"
+          placeholder={placeholder}
+          maxLength={254}
+          autoFocus
+          onFocus={(e) => {
+            // Select the name without its extension, as Finder does.
+            const dot = e.target.value.lastIndexOf('.');
+            e.target.setSelectionRange(0, dot > 0 ? dot : e.target.value.length);
+          }}
+        />
+        {hasSlash && <p className="mt-2 text-sm text-recession-soft">Names can&apos;t contain / or \.</p>}
+        <div className="mt-6 flex gap-3">
+          <button type="button" onClick={onClose} className={clsx(dialogButton, 'border border-horizon text-approach-dim hover:text-approach')}>
+            Cancel
+          </button>
+          <button type="submit" disabled={!isValid} className={clsx(dialogButton, 'bg-ring font-medium text-void hover:bg-[#ffd47a] disabled:opacity-40')}>
+            {confirmLabel}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+interface Band { x0: number; y0: number; x1: number; y1: number }
 
 export default function Home() {
   const {
-    isConnected, isConnecting, files, connect, navigate, navigateUp, downloadFile, uploadFiles, currentPath, error,
-    isLoadingFiles, searchQuery, setSearchQuery, sortBy, setSortBy, loadThumbnail, thumbnails, sortOrder, setSortOrder, transfers,
-    goBack, goForward, goHome, canGoBack, canGoForward, pauseTransfer, resumeTransfer, cancelTransfer, viewMode, setViewMode,
-    selectedFiles, toggleFileSelection, clearSelection, selectAll, deleteSelected, renameFile, moveFiles, copyFiles,
-    createNewFolder, downloadMultiple, currentStorageId, currentParentHandle, loadFiles
+    isSupported, isConnected, isConnecting, files, connect, disconnect, navigate, navigateUp, navigateToPathIndex,
+    downloadFile, uploadFiles, currentPath, error, clearError, isLoadingFiles, loadProgress, deviceName,
+    searchQuery, setSearchQuery, sortBy, setSortBy, loadThumbnail, thumbnails, sortOrder, setSortOrder, transfers,
+    goBack, goForward, goHome, canGoBack, canGoForward, pauseTransfer, resumeTransfer, cancelTransfer,
+    isDeviceHeldByPausedUpload, viewMode, setViewMode, selectedFiles, toggleFileSelection, setSelection,
+    clearSelection, selectAll, deleteFiles, renameFile, moveFiles, createNewFolder, downloadMultiple,
+    storages, currentStorageId, selectStorage, refresh,
   } = useMtp();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
-
-  const [showRenameDialog, setShowRenameDialog] = useState(false);
-  const [renameTarget, setRenameTarget] = useState<MtpObjectInfo | null>(null);
-  const [newName, setNewName] = useState('');
-
-  const [showCreateFolderDialog, setShowCreateFolderDialog] = useState(false);
-  const [newFolderName, setNewFolderName] = useState('');
-
-  const [dragOver, setDragOver] = useState<number | null>(null);
-
-  const [showDetailsPanel, setShowDetailsPanel] = useState(false);
-  const [detailsFile, setDetailsFile] = useState<MtpObjectInfo | null>(null);
-
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: MtpObjectInfo | null } | null>(null);
-
-  const [isDragSelecting, setIsDragSelecting] = useState(false);
-  const [dragSelectStart, setDragSelectStart] = useState<{ x: number; y: number } | null>(null);
-  const [dragSelectEnd, setDragSelectEnd] = useState<{ x: number; y: number } | null>(null);
   const fileListRef = useRef<HTMLDivElement>(null);
+  const dragDepthRef = useRef(0);
 
-  const [isDragOver, setIsDragOver] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<MtpObjectInfo | null>(null);
+  const [showCreateFolderDialog, setShowCreateFolderDialog] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<MtpObjectInfo[] | null>(null);
+  const [detailsFile, setDetailsFile] = useState<MtpObjectInfo | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: MtpObjectInfo | null } | null>(null);
+  const [dragOverHandle, setDragOverHandle] = useState<number | null>(null);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
+  const [band, setBand] = useState<Band | null>(null);
+  const [connectEnergy, setConnectEnergy] = useState(0);
+
+  const isDialogOpen = renameTarget !== null || showCreateFolderDialog || deleteTargets !== null || detailsFile !== null;
+  const currentStorage = storages.find(s => s.id === currentStorageId);
+  const folderName = currentPath.at(-1)?.name ?? currentStorage?.name ?? 'Phone';
+
+  const closeDialogs = () => {
+    setRenameTarget(null);
+    setShowCreateFolderDialog(false);
+    setDeleteTargets(null);
+    setDetailsFile(null);
+  };
+
+  const requestDelete = (targets: MtpObjectInfo[]) => {
+    if (targets.length > 0) setDeleteTargets(targets);
+  };
+
+  const selectedItems = () => files.filter(f => selectedFiles.has(f.handle));
 
   // Keyboard shortcuts
+  const onKeyDown = useEffectEvent((e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      if (contextMenu) setContextMenu(null);
+      else if (isDialogOpen) closeDialogs();
+      else clearSelection();
+      return;
+    }
+    // Leave every other key to dialogs and text fields.
+    if (!isConnected || isDialogOpen || isTypingTarget(e.target)) return;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      selectAll();
+    } else if ((e.key === 'Delete' || (e.key === 'Backspace' && e.metaKey)) && selectedFiles.size > 0) {
+      e.preventDefault();
+      requestDelete(selectedItems());
+    }
+  });
+
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isConnected) return;
-
-      // Ctrl/Cmd + A - Select All
-      if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
-        e.preventDefault();
-        selectAll();
-      }
-
-      // Delete key - Delete selected
-      if (e.key === 'Delete' && selectedFiles.size > 0) {
-        e.preventDefault();
-        deleteSelected();
-      }
-
-      // Escape - Clear selection, close menus
-      if (e.key === 'Escape') {
-        setContextMenu(null);
-        setShowDetailsPanel(false);
-        clearSelection();
-      }
-    };
-
-    const handleClick = () => {
-      setContextMenu(null);
-    };
-
+    const handleKeyDown = (e: KeyboardEvent) => onKeyDown(e);
+    const closeContextMenu = () => setContextMenu(null);
     window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('click', handleClick);
+    window.addEventListener('click', closeContextMenu);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('click', handleClick);
+      window.removeEventListener('click', closeContextMenu);
     };
-  }, [isConnected, selectAll, deleteSelected, clearSelection, selectedFiles.size]);
-
-  // Drag and drop handlers
-  const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!isDragOver) {
-      setIsDragOver(true);
-    }
-  }, [isDragOver]);
-
-  const handleDragLeave = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    // Only set drag over to false if we're leaving the main container
-    if (e.currentTarget === e.target) {
-      setIsDragOver(false);
-    }
   }, []);
 
-  const handleDrop = useCallback(async (e: React.DragEvent) => {
+  // Drag and drop upload. Dragging items within the list must not trigger the upload overlay.
+  const carriesFiles = (e: React.DragEvent) => e.dataTransfer.types.includes('Files');
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!carriesFiles(e)) return;
     e.preventDefault();
-    e.stopPropagation();
-    setIsDragOver(false);
+    dragDepthRef.current++;
+    setIsFileDragOver(true);
+  };
 
-    if (!isConnected) return;
+  const handleDragOver = (e: React.DragEvent) => {
+    if (carriesFiles(e)) e.preventDefault();
+  };
 
-    const files = e.dataTransfer.files;
-    if (files && files.length > 0) {
-      await uploadFiles(files);
-    }
-  }, [isConnected, uploadFiles]);
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!carriesFiles(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsFileDragOver(false);
+  };
 
-  // Clear selection when navigating
-  useEffect(() => {
-    clearSelection();
-  }, [currentPath, clearSelection]);
+  const handleDrop = async (e: React.DragEvent) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsFileDragOver(false);
+    const entries = await entriesFromDrop(e.dataTransfer);
+    await uploadFiles(entries);
+  };
 
-  return (
-    <main className="min-h-screen bg-black text-white font-sans selection:bg-blue-500/30 relative overflow-hidden">
-      {/* Background gradient effects */}
-      <div className="fixed inset-0 z-0 pointer-events-none">
-        <div className="absolute top-0 right-0 w-[500px] h-[500px] bg-blue-500/10 rounded-full blur-[120px]" />
-        <div className="absolute bottom-0 left-0 w-[500px] h-[500px] bg-purple-500/10 rounded-full blur-[120px]" />
-      </div>
-      {/* Header */}
-      <div className="relative z-40 h-16 border-b border-white/10 flex items-center px-6 justify-between bg-black/50 backdrop-blur-xl sticky top-0">
-        <div className="flex items-center gap-4 flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg flex items-center justify-center shadow-lg shadow-blue-900/20 overflow-hidden">
-              <img src="/logo.png" alt="WebMTP" className="w-full h-full object-cover" />
-            </div>
-            <span className="font-bold text-lg tracking-tight text-white hidden sm:block">WebMTP</span>
+  // Rubber-band selection, started by dragging on empty space.
+  const handleBandStart = (e: React.MouseEvent) => {
+    if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey) return;
+    if ((e.target as HTMLElement).closest('[data-handle], button, input, a')) return;
+
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (!moved && Math.abs(ev.clientX - x0) < 4 && Math.abs(ev.clientY - y0) < 4) return;
+      moved = true;
+      setBand({ x0, y0, x1: ev.clientX, y1: ev.clientY });
+
+      const left = Math.min(x0, ev.clientX), right = Math.max(x0, ev.clientX);
+      const top = Math.min(y0, ev.clientY), bottom = Math.max(y0, ev.clientY);
+      const hits: number[] = [];
+      fileListRef.current?.querySelectorAll<HTMLElement>('[data-handle]').forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.left < right && r.right > left && r.top < bottom && r.bottom > top) hits.push(Number(el.dataset.handle));
+      });
+      setSelection(hits);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setBand(null);
+      if (!moved) clearSelection();
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const fileInputs = (
+    <>
+      <input
+        type="file"
+        multiple
+        className="hidden"
+        ref={fileInputRef}
+        onChange={(e) => {
+          if (e.target.files) uploadFiles(e.target.files);
+          e.target.value = ''; // allow picking the same files again
+        }}
+      />
+      <input
+        type="file"
+        webkitdirectory=""
+        className="hidden"
+        ref={folderInputRef}
+        onChange={(e) => {
+          if (e.target.files) uploadFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+    </>
+  );
+
+  // ——— Not connected: the disk waits for a phone ———
+  if (!isConnected) {
+    return (
+      <main className="relative flex min-h-svh flex-col overflow-hidden bg-void text-approach">
+        <header className="relative z-10 flex h-16 items-center px-6">
+          <Link href="/" className="flex items-center gap-3">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/logo.png" alt="" className="h-7 w-auto" />
+            <span className="font-display text-sm font-light tracking-[0.42em]">WEBMTP</span>
+          </Link>
+        </header>
+
+        <div className="relative flex flex-1 flex-col items-center justify-center px-6 pb-16">
+          <div className="pointer-events-none relative mb-6 aspect-[10/9] w-[min(92vw,34rem)]" aria-hidden="true">
+            <TransferScene mode="waiting" energy={isConnecting ? 1 : connectEnergy} className="size-full" />
           </div>
 
-          {isConnected && (
-            <>
-              <div className="h-6 w-px bg-neutral-800 mx-2" />
-
-              {/* Navigation Controls */}
-              <div className="flex items-center gap-1">
+          <div className="relative flex max-w-md flex-col items-center text-center">
+            {isSupported ? (
+              <>
+                <h1 className="font-display text-[2.5rem] font-extralight leading-tight">
+                  {isConnecting ? 'Reaching your phone…' : 'Connect your phone'}
+                </h1>
+                <p className="mt-4 leading-relaxed text-approach-dim">
+                  Plug it in with a USB cable, unlock it, and choose <span className="text-approach">File Transfer</span> in
+                  the USB notification.
+                </p>
                 <button
-                  onClick={goBack}
-                  disabled={!canGoBack}
-                  className="p-1.5 rounded-md hover:bg-neutral-800 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
-                  title="Go Back"
+                  onClick={connect}
+                  disabled={isConnecting}
+                  data-live={isConnecting}
+                  onPointerEnter={() => setConnectEnergy(1)}
+                  onPointerLeave={() => setConnectEnergy(0)}
+                  className="pill-orbit mt-10 h-14 pl-8 pr-2.5 text-xs"
                 >
-                  <ChevronLeft className="w-5 h-5 text-neutral-400" />
+                  <span>{isConnecting ? 'Connecting' : 'Connect phone'}</span>
+                  <span className="grid size-9 place-items-center rounded-full border border-ring/70 text-ring" aria-hidden="true">
+                    {isConnecting ? <Loader2 className="size-4 animate-spin" /> : <span className="ring-dot !size-3" />}
+                  </span>
                 </button>
-                <button
-                  onClick={goForward}
-                  disabled={!canGoForward}
-                  className="p-1.5 rounded-md hover:bg-neutral-800 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
-                  title="Go Forward"
-                >
-                  <ChevronRight className="w-5 h-5 text-neutral-400" />
-                </button>
-                <button
-                  onClick={goHome}
-                  className="p-1.5 rounded-md hover:bg-neutral-800 transition-colors"
-                  title="Go Home"
-                >
-                  <HomeIcon className="w-4 h-4 text-neutral-400" />
-                </button>
-              </div>
-
-              <div className="h-6 w-px bg-neutral-800 mx-2" />
-
-              {/* Breadcrumbs */}
-              <div className="flex items-center gap-1 overflow-hidden text-sm mask-linear-fade">
-                <button
-                  onClick={goHome}
-                  className={clsx(
-                    "flex items-center gap-1.5 px-2 py-1 rounded-md transition-colors",
-                    currentPath.length === 0 ? "bg-neutral-800 text-white" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/50"
-                  )}
-                >
-                  <HardDrive className="w-3.5 h-3.5" />
-                  <span>Root</span>
-                </button>
-                {currentPath.map((folder, i) => (
-                  <div key={folder.handle} className="flex items-center gap-1 min-w-0">
-                    <span className="text-neutral-600">/</span>
-                    <button
-                      onClick={() => {
-                        // Ideally implement jump to history index
-                      }}
-                      className={clsx(
-                        "px-2 py-1 rounded-md transition-colors truncate max-w-[150px]",
-                        i === currentPath.length - 1 ? "bg-neutral-800 text-white font-medium" : "text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/50"
-                      )}
-                    >
-                      {folder.name}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
+              </>
+            ) : (
+              <>
+                <h1 className="font-display text-[2.5rem] font-extralight leading-tight">This browser can&apos;t reach USB</h1>
+                <p className="mt-4 leading-relaxed text-approach-dim">
+                  WebMTP needs WebUSB. Open this page in Chrome, Edge or Opera on your Mac.
+                </p>
+              </>
+            )}
+            {error && (
+              <p role="alert" className="mt-8 flex items-start gap-2.5 text-left text-sm leading-relaxed text-recession-soft">
+                <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                <span>{error}</span>
+              </p>
+            )}
+          </div>
         </div>
+      </main>
+    );
+  }
 
-        {/* File Operations Toolbar */}
-        {isConnected && selectedFiles.size > 0 && (
-          <div className="flex items-center gap-2 bg-neutral-900 px-3 py-1.5 rounded-lg border border-neutral-800">
-            <span className="text-xs text-neutral-400">{selectedFiles.size} selected</span>
-            <div className="h-4 w-px bg-neutral-800" />
-            <button
-              onClick={() => downloadMultiple(Array.from(selectedFiles))}
-              className="p-1.5 rounded-md hover:bg-blue-500/10 text-blue-400 hover:text-blue-300 transition-colors"
-              title="Download Selected"
-            >
-              <Download className="w-4 h-4" />
+  // ——— Connected: the file browser ———
+  return (
+    <main className="flex min-h-svh flex-col bg-void text-approach">
+      {fileInputs}
+
+      <header className="sticky top-0 z-40 border-b border-horizon/80 bg-void/90 backdrop-blur-md">
+        {/* Row 1: where you are */}
+        <div className="flex h-14 items-center gap-3 px-4 sm:px-6">
+          <Link href="/" className="mr-2 flex shrink-0 items-center gap-2.5" title="WebMTP home">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/logo.png" alt="WebMTP" className="h-6 w-auto" />
+          </Link>
+
+          <nav className="flex shrink-0 items-center" aria-label="History">
+            <button onClick={goBack} disabled={!canGoBack} className={iconButton} title="Back" aria-label="Back">
+              <ChevronLeft className="size-[1.1rem]" />
             </button>
-            <button
-              onClick={() => deleteSelected()}
-              className="p-1.5 rounded-md hover:bg-red-500/10 text-red-400 hover:text-red-300 transition-colors"
-              title="Delete Selected"
-            >
-              <Trash2 className="w-4 h-4" />
+            <button onClick={goForward} disabled={!canGoForward} className={iconButton} title="Forward" aria-label="Forward">
+              <ChevronRight className="size-[1.1rem]" />
             </button>
-            {selectedFiles.size === 1 && (
+            <button onClick={navigateUp} disabled={currentPath.length === 0} className={iconButton} title="Enclosing folder" aria-label="Enclosing folder">
+              <CornerLeftUp className="size-4" />
+            </button>
+          </nav>
+
+          {/* Path */}
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-sm" aria-label="Path">
+            {storages.length > 1 ? (
+              <label className="relative flex shrink-0 items-center">
+                <HardDrive className="pointer-events-none absolute left-2.5 size-3.5 text-disk-bright" />
+                <select
+                  value={currentStorageId ?? ''}
+                  onChange={(e) => selectStorage(Number(e.target.value))}
+                  className="h-8 max-w-[16rem] appearance-none rounded-full bg-transparent pl-8 pr-7 text-approach outline-none hover:bg-void-raised"
+                  title="Storage"
+                >
+                  {storages.map(storage => (
+                    <option key={storage.id} value={storage.id} className="bg-void-raised">{storage.name}</option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 size-3 text-approach-faint" />
+              </label>
+            ) : (
               <button
-                onClick={() => {
-                  const file = files.find(f => selectedFiles.has(f.handle));
-                  if (file) {
-                    setRenameTarget(file);
-                    setNewName(file.filename);
-                    setShowRenameDialog(true);
-                  }
-                }}
-                className="p-1.5 rounded-md hover:bg-neutral-700 text-neutral-400 hover:text-white transition-colors"
-                title="Rename"
+                onClick={goHome}
+                className={clsx('flex h-8 shrink-0 items-center gap-2 rounded-full px-2.5 hover:bg-void-raised', currentPath.length === 0 ? 'text-approach' : 'text-approach-dim')}
               >
-                <Edit2 className="w-4 h-4" />
+                <HardDrive className="size-3.5 text-disk-bright" />
+                <span>{currentStorage?.name || 'Phone'}</span>
               </button>
             )}
-            <button
-              onClick={clearSelection}
-              className="p-1.5 rounded-md hover:bg-neutral-700 text-neutral-400 hover:text-white transition-colors"
-              title="Clear Selection"
-            >
-              <X className="w-4 h-4" />
+            {currentPath.map((folder, i) => (
+              <div key={folder.handle} className="flex min-w-0 items-center gap-1">
+                <ChevronRight className="size-3.5 shrink-0 text-approach-faint" />
+                <button
+                  onClick={() => navigateToPathIndex(i)}
+                  className={clsx(
+                    'h-8 max-w-[11rem] truncate rounded-full px-2.5 hover:bg-void-raised',
+                    i === currentPath.length - 1 ? 'text-approach' : 'text-approach-dim',
+                  )}
+                >
+                  {folder.name}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {/* Device */}
+          <div className="flex shrink-0 items-center gap-3">
+            <span className="hidden items-center gap-2.5 text-xs text-approach-dim lg:flex" title={deviceName}>
+              <span className="relative grid size-2.5 place-items-center">
+                <span className="absolute size-2.5 animate-ping rounded-full bg-ring/40 motion-reduce:hidden" />
+                <span className="size-1.5 rounded-full bg-ring" />
+              </span>
+              <span className="max-w-[10rem] truncate">{deviceName}</span>
+              {currentStorage && currentStorage.capacity > 0 && (
+                <span className="font-mono text-approach-faint">{formatBytes(currentStorage.freeSpace, 1)} free</span>
+              )}
+            </span>
+            <button onClick={disconnect} className={iconButton} title="Disconnect phone" aria-label="Disconnect phone">
+              <Unplug className="size-4" />
             </button>
           </div>
-        )}
+        </div>
 
-        {/* Search & Sort & Upload */}
-        {isConnected && (
-          <div className="flex items-center gap-3">
-            {/* Create Folder Button */}
-            <button
-              onClick={() => setShowCreateFolderDialog(true)}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800 transition-all flex items-center gap-2 border border-neutral-800"
-              title="Create Folder"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">New Folder</span>
-            </button>
-
-            <div className="h-6 w-px bg-neutral-800" />
-
-            {/* Upload Controls */}
-            <div className="flex items-center gap-1 bg-neutral-900 p-1 rounded-lg border border-neutral-800">
-              <input
-                type="file"
-                multiple
-                className="hidden"
-                ref={fileInputRef}
-                onChange={(e) => {
-                  if (e.target.files) uploadFiles(e.target.files);
-                  e.target.value = ''; // Reset
-                }}
-              />
-              <input
-                type="file"
-                // @ts-ignore
-                webkitdirectory=""
-                directory=""
-                className="hidden"
-                ref={folderInputRef}
-                onChange={(e) => {
-                  if (e.target.files) uploadFiles(e.target.files);
-                  e.target.value = ''; // Reset
-                }}
-              />
-
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                className="px-3 py-1.5 rounded-md text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800 transition-all flex items-center gap-2"
-                title="Upload Files"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Files</span>
+        {/* Row 2: what you can do */}
+        <div className="flex h-14 items-center gap-3 border-t border-horizon/50 px-4 sm:px-6">
+          {selectedFiles.size > 0 ? (
+            <div className="flex items-center gap-2 animate-in fade-in duration-150">
+              <span className="mr-1 inline-flex h-9 items-center gap-2 rounded-full bg-ring/10 px-4 text-[0.8125rem] text-ring">
+                <span className="font-mono">{selectedFiles.size}</span> selected
+              </span>
+              <button onClick={() => downloadMultiple(Array.from(selectedFiles))} className={clsx(toolButton, 'hover:!border-disk-bright hover:!text-disk-bright')}>
+                <Download className="size-3.5" /> <span className="max-sm:hidden">Download</span>
               </button>
-              <div className="w-px h-4 bg-neutral-800" />
-              <button
-                onClick={() => folderInputRef.current?.click()}
-                className="px-3 py-1.5 rounded-md text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800 transition-all flex items-center gap-2"
-                title="Upload Folder"
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Folder</span>
+              {selectedFiles.size === 1 && (
+                <button onClick={() => setRenameTarget(selectedItems()[0] ?? null)} className={toolButton}>
+                  <Pencil className="size-3.5" /> <span className="max-sm:hidden">Rename</span>
+                </button>
+              )}
+              <button onClick={() => requestDelete(selectedItems())} className={clsx(toolButton, 'hover:!border-recession hover:!text-recession-soft')}>
+                <Trash2 className="size-3.5" /> <span className="max-sm:hidden">Delete</span>
+              </button>
+              <button onClick={clearSelection} className={iconButton} title="Clear selection" aria-label="Clear selection">
+                <X className="size-4" />
               </button>
             </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button onClick={() => fileInputRef.current?.click()} className={clsx(toolButton, 'hover:!border-recession hover:!text-recession-soft')} title="Send files to the phone">
+                <Upload className="size-3.5" /> <span className="max-sm:hidden">Send files</span>
+              </button>
+              <button onClick={() => folderInputRef.current?.click()} className={clsx(toolButton, 'max-md:hidden')} title="Send a folder to the phone">
+                <FolderUp className="size-3.5" /> Send folder
+              </button>
+              <button onClick={() => setShowCreateFolderDialog(true)} className={toolButton} title="New folder">
+                <FolderPlus className="size-3.5" /> <span className="max-sm:hidden">New folder</span>
+              </button>
+            </div>
+          )}
 
-            <div className="h-6 w-px bg-neutral-800" />
-
-            <div className="relative group">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 group-focus-within:text-blue-500 transition-colors" />
+          <div className="ml-auto flex items-center gap-2">
+            <label className="relative hidden sm:block">
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-approach-faint" />
               <input
-                type="text"
+                type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search..."
-                className="bg-neutral-900 border border-neutral-800 rounded-full pl-9 pr-4 py-1.5 text-sm focus:outline-none focus:border-blue-500/50 focus:ring-2 focus:ring-blue-500/10 w-32 focus:w-48 transition-all"
+                placeholder="Search"
+                aria-label="Search this folder"
+                className="h-9 w-44 rounded-full border border-horizon bg-transparent pl-8 pr-3 text-[0.8125rem] text-approach outline-none transition-[width,border-color] duration-300 ease-out focus:w-60 focus:border-ring"
               />
-            </div>
-            <div className="h-6 w-px bg-neutral-800" />
+            </label>
 
-            {/* View Mode Toggle */}
-            <div className="flex bg-neutral-900 p-1 rounded-lg border border-neutral-800">
-              <button
-                onClick={() => setViewMode('grid')}
-                className={clsx(
-                  "p-1.5 rounded-md transition-all",
-                  viewMode === 'grid' ? "bg-neutral-700 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-300"
-                )}
-                title="Grid View"
-              >
-                <LayoutGrid className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => setViewMode('list')}
-                className={clsx(
-                  "p-1.5 rounded-md transition-all",
-                  viewMode === 'list' ? "bg-neutral-700 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-300"
-                )}
-                title="List View"
-              >
-                <List className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="h-6 w-px bg-neutral-800" />
-
-            <div className="flex bg-neutral-900 p-1 rounded-lg border border-neutral-800">
+            <div className="flex h-9 items-center rounded-full border border-horizon p-0.5" role="group" aria-label="Sort">
               {(['name', 'date', 'size'] as const).map((key) => (
                 <button
                   key={key}
@@ -382,489 +493,329 @@ export default function Home() {
                       setSortOrder(prev => prev === 'asc' ? 'desc' : 'asc');
                     } else {
                       setSortBy(key);
-                      setSortOrder('asc');
+                      // Names read best A to Z; dates and sizes are most useful newest/largest first.
+                      setSortOrder(key === 'name' ? 'asc' : 'desc');
                     }
                   }}
-                  className={clsx(
-                    "px-3 py-1.5 rounded-md text-xs font-medium transition-all flex items-center gap-1.5",
-                    sortBy === key ? "bg-neutral-700 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-300"
-                  )}
+                  aria-pressed={sortBy === key}
+                  className={clsx(segment, sortBy === key ? 'bg-horizon text-approach' : 'text-approach-faint hover:text-approach')}
                 >
                   {key.charAt(0).toUpperCase() + key.slice(1)}
-                  {sortBy === key && (
-                    sortOrder === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />
-                  )}
+                  {sortBy === key && (sortOrder === 'asc' ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />)}
                 </button>
               ))}
             </div>
+
+            <div className="flex h-9 items-center rounded-full border border-horizon p-0.5" role="group" aria-label="View">
+              <button onClick={() => setViewMode('grid')} aria-pressed={viewMode === 'grid'} className={clsx(segment, '!px-2', viewMode === 'grid' ? 'bg-horizon text-approach' : 'text-approach-faint hover:text-approach')} title="Icons">
+                <LayoutGrid className="size-3.5" />
+              </button>
+              <button onClick={() => setViewMode('list')} aria-pressed={viewMode === 'list'} className={clsx(segment, '!px-2', viewMode === 'list' ? 'bg-horizon text-approach' : 'text-approach-faint hover:text-approach')} title="List">
+                <List className="size-3.5" />
+              </button>
+            </div>
+
+            <button onClick={refresh} disabled={isLoadingFiles} className={iconButton} title="Refresh" aria-label="Refresh">
+              <RefreshCw className={clsx('size-4', isLoadingFiles && 'animate-spin')} />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div
+        className="relative flex-1 select-none px-4 pb-28 pt-6 sm:px-6"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        onMouseDown={handleBandStart}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setContextMenu({ x: e.clientX, y: e.clientY, file: null });
+        }}
+      >
+        {error && (
+          <div role="alert" className="mb-5 flex items-start gap-3 rounded-xl border border-recession/40 bg-recession/[0.06] px-4 py-3 text-sm">
+            <AlertCircle className="mt-0.5 size-4 shrink-0 text-recession-soft" />
+            <p className="flex-1 leading-relaxed text-approach">{error}</p>
+            <button onClick={clearError} className="text-approach-faint hover:text-approach" aria-label="Dismiss">
+              <X className="size-4" />
+            </button>
           </div>
         )}
-      </div>
 
-      {/* Main Content */}
-      <div className="relative z-10 p-8">
-        {!isConnected ? (
-          <div className="h-[calc(100vh-10rem)] flex flex-col items-center justify-center gap-8 animate-in fade-in zoom-in duration-500">
-            <div className="relative">
-              <div className="absolute inset-0 bg-blue-500/20 blur-3xl rounded-full" />
-              <div className="w-24 h-24 bg-neutral-900 border border-neutral-800 rounded-3xl flex items-center justify-center shadow-2xl relative z-10">
-                <Smartphone className="w-10 h-10 text-neutral-400" />
-              </div>
-              {isConnecting && (
-                <div className="absolute -right-2 -bottom-2">
-                  <Loader2 className="w-8 h-8 text-blue-500 animate-spin" />
-                </div>
-              )}
-            </div>
-            <div className="text-center space-y-4">
-              <h2 className="text-2xl font-bold text-white">Connect Device</h2>
-              <p className="text-neutral-400 max-w-xs mx-auto">
-                Connect your Android device via USB and ensure file transfer mode is enabled.
-              </p>
-            </div>
-            <button
-              onClick={connect}
-              disabled={isConnecting}
-              className="bg-white text-black px-10 py-4 rounded-full font-medium hover:bg-neutral-200 disabled:opacity-50 disabled:cursor-not-allowed transition-all active:scale-95 shadow-lg shadow-white/10"
-            >
-              {isConnecting ? 'Connecting...' : 'Connect via USB'}
-            </button>
-            {error && (
-              <div className="flex items-center gap-2 text-red-400 bg-red-400/10 px-4 py-2 rounded-lg text-sm border border-red-400/20">
-                <AlertCircle className="w-4 h-4" />
-                <span>{error}</span>
-              </div>
+        {isDeviceHeldByPausedUpload && (
+          <div className="mb-5 flex items-start gap-3 rounded-xl border border-ring/40 bg-ring/[0.06] px-4 py-3 text-sm">
+            <AlertCircle className="mt-0.5 size-4 shrink-0 text-ring" />
+            <p className="leading-relaxed text-approach">
+              An upload is paused. The phone can&apos;t browse or transfer anything else until you resume or cancel it.
+            </p>
+          </div>
+        )}
+
+        {isLoadingFiles ? (
+          <div className="flex flex-col items-center justify-center gap-4 py-32 text-approach-faint">
+            <Loader2 className="size-6 animate-spin text-ring" />
+            <p className="font-mono text-xs">
+              {loadProgress && loadProgress.total > 25 ? `Reading ${loadProgress.done} of ${loadProgress.total} items` : 'Reading folder'}
+            </p>
+          </div>
+        ) : files.length === 0 ? (
+          <div className="mx-auto flex max-w-sm flex-col items-center py-28 text-center">
+            {searchQuery ? (
+              <>
+                <Search className="size-8 text-approach-faint" strokeWidth={1.25} />
+                <p className="mt-5 font-display text-2xl font-light">Nothing matches “{searchQuery}”</p>
+                <button onClick={() => setSearchQuery('')} className={clsx(toolButton, 'mt-6')}>Clear search</button>
+              </>
+            ) : currentPath.length > 0 ? (
+              <>
+                <FolderOpen className="size-9 text-disk-bright" strokeWidth={1.1} />
+                <p className="mt-5 font-display text-2xl font-light">{folderName} is empty</p>
+                <p className="mt-2 text-sm text-approach-dim">Drop files here to send them to the phone.</p>
+              </>
+            ) : (
+              <>
+                <FolderOpen className="size-9 text-approach-faint" strokeWidth={1.1} />
+                <p className="mt-5 font-display text-2xl font-light">No files showing</p>
+                <ul className="mt-6 space-y-3 text-left text-sm leading-relaxed text-approach-dim">
+                  <li>Unlock the phone and keep it unlocked while browsing.</li>
+                  <li>Set USB mode to <span className="text-approach">File Transfer</span>, not Charging only.</li>
+                  <li>If the phone asks to allow access to its data, allow it, then press refresh.</li>
+                  <li>Still nothing? Try another cable or USB port.</li>
+                </ul>
+              </>
             )}
           </div>
         ) : (
-          <div
-            className="space-y-4 pb-24 relative"
-            onDragOver={handleDragOver}
-            onDragLeave={handleDragLeave}
-            onDrop={handleDrop}
-          >
-            {/* Back Button (Mobile/Small screens or just general convenience) */}
-            {currentPath.length > 0 && (
-              <button
-                onClick={navigateUp}
-                className="flex items-center gap-2 text-neutral-400 hover:text-white mb-6 px-3 py-2 rounded-lg hover:bg-neutral-900 w-fit transition-colors"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                <span>Back to {currentPath.length > 1 ? currentPath[currentPath.length - 2].name : 'Root'}</span>
-              </button>
-            )}
-
-            {/* Error Message */}
-            {error && (
-              <div className="flex items-start gap-3 text-amber-400 bg-amber-400/10 px-4 py-3 rounded-lg text-sm border border-amber-400/20 mb-4">
-                <AlertCircle className="w-5 h-5 mt-0.5 flex-shrink-0" />
-                <div className="flex-1">
-                  <p className="font-medium mb-1">Directory Access Issue</p>
-                  <p className="text-amber-300/80">{error}</p>
-                </div>
+          <>
+            {viewMode === 'list' && (
+              <div className="mb-1 grid grid-cols-[2.25rem_minmax(0,1fr)_6rem_7.5rem_2rem] gap-4 border-b border-horizon/60 px-3 pb-2 label-orbit !text-[0.625rem] text-approach-faint max-md:grid-cols-[2.25rem_minmax(0,1fr)_5rem_2rem]">
+                <span />
+                <span>Name</span>
+                <span className="text-right">Size</span>
+                <span className="max-md:hidden">Modified</span>
+                <span />
               </div>
             )}
+            <div
+              ref={fileListRef}
+              className={clsx(
+                viewMode === 'grid'
+                  ? 'grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-x-3 gap-y-5'
+                  : 'flex flex-col',
+              )}
+            >
+              {files.map((file, index) => (
+                <FileItem
+                  key={file.handle}
+                  file={file}
+                  index={index}
+                  onNavigate={navigate}
+                  onDownload={downloadFile}
+                  loadThumbnail={loadThumbnail}
+                  thumbnailUrl={thumbnails[file.handle]}
+                  viewMode={viewMode}
+                  isSelected={selectedFiles.has(file.handle)}
+                  onSelect={toggleFileSelection}
+                  onShowDetails={setDetailsFile}
+                  onContextMenu={(e, target) => setContextMenu({ x: e.clientX, y: e.clientY, file: target })}
+                  onFileDragStart={(e) => {
+                    e.dataTransfer.effectAllowed = 'move';
+                    if (!selectedFiles.has(file.handle)) toggleFileSelection(file.handle, index);
+                  }}
+                  onDragOver={(e) => {
+                    // Only folders accept items dragged within the list.
+                    if (!isFolder(file) || carriesFiles(e)) return;
+                    e.preventDefault();
+                    setDragOverHandle(file.handle);
+                  }}
+                  onDragLeave={() => setDragOverHandle(null)}
+                  onDrop={(e) => {
+                    setDragOverHandle(null);
+                    if (!isFolder(file) || carriesFiles(e)) return;
+                    e.preventDefault();
+                    if (selectedFiles.size > 0) moveFiles(Array.from(selectedFiles), file.handle);
+                  }}
+                  isDragOver={dragOverHandle === file.handle}
+                />
+              ))}
+            </div>
+            <p className="mt-10 text-center font-mono text-[0.6875rem] text-approach-faint">
+              {files.length} {files.length === 1 ? 'item' : 'items'}
+            </p>
+          </>
+        )}
 
-            {isLoadingFiles ? (
-              <div className="flex flex-col items-center justify-center py-24 text-neutral-500 gap-4">
-                <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
-                <p>Loading files...</p>
-              </div>
-            ) : files.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-16 px-4 text-center text-neutral-400 gap-6 max-w-md mx-auto">
-                <Folder className="w-16 h-16 opacity-30" />
-                <div className="space-y-2">
-                  <p className="text-lg font-medium text-white">No files found</p>
-                  <p className="text-sm">
-                    If you're not seeing any files, try these steps:
-                  </p>
-                </div>
-                <ul className="text-sm space-y-2 text-left w-full bg-white/5 p-4 rounded-lg border border-white/10">
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 mt-0.5 text-green-400 flex-shrink-0" />
-                    <span>Make sure your phone is unlocked and set to <span className="font-medium text-white">File Transfer</span> or <span className="font-medium text-white">MTP</span> mode (not just charging)</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 mt-0.5 text-green-400 flex-shrink-0" />
-                    <span>Try a different USB port or cable if available</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 mt-0.5 text-green-400 flex-shrink-0" />
-                    <span>Check if your phone shows a notification to allow file transfer</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <Check className="w-4 h-4 mt-0.5 text-green-400 flex-shrink-0" />
-                    <span>Refresh the page</span>
-                  </li>
-                </ul>
-              </div>
-            ) : (
-              <div
-                ref={fileListRef}
-                className={clsx(
-                  "relative",
-                  viewMode === 'grid'
-                    ? "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-6"
-                    : "flex flex-col gap-2"
-                )}
-                onMouseDown={(e) => {
-                  if (e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.target === e.currentTarget) {
-                    setIsDragSelecting(true);
-                    setDragSelectStart({ x: e.clientX, y: e.clientY });
-                    setDragSelectEnd({ x: e.clientX, y: e.clientY });
-                    clearSelection();
-                  }
-                }}
-                onMouseMove={(e) => {
-                  if (isDragSelecting && dragSelectStart) {
-                    setDragSelectEnd({ x: e.clientX, y: e.clientY });
-                  }
-                }}
-                onMouseUp={() => {
-                  setIsDragSelecting(false);
-                  setDragSelectStart(null);
-                  setDragSelectEnd(null);
-                }}
-              >
-                {files.map((file, index) => (
-                  <FileItem
-                    key={file.handle}
-                    file={file}
-                    index={index}
-                    onNavigate={navigate}
-                    onDownload={downloadFile}
-                    loadThumbnail={loadThumbnail}
-                    thumbnailUrl={thumbnails[file.handle]}
-                    viewMode={viewMode}
-                    isSelected={selectedFiles.has(file.handle)}
-                    onSelect={toggleFileSelection}
-                    onShowDetails={(file) => {
-                      setDetailsFile(file);
-                      setShowDetailsPanel(true);
-                    }}
-                    onContextMenu={(e, file) => {
-                      e.preventDefault();
-                      setContextMenu({ x: e.clientX, y: e.clientY, file });
-                    }}
-                    onFileDragStart={() => {
-                      if (!selectedFiles.has(file.handle)) {
-                        toggleFileSelection(file.handle, index);
-                      }
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      if (file.format === MtpObjectFormat.Association) {
-                        setDragOver(file.handle);
-                      }
-                    }}
-                    onDragLeave={() => setDragOver(null)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setDragOver(null);
-                      if (file.format === MtpObjectFormat.Association && selectedFiles.size > 0) {
-                        moveFiles(Array.from(selectedFiles), file.handle);
-                      }
-                    }}
-                    isDragOver={dragOver === file.handle}
-                  />
-                ))}
-
-                {/* Drag Select Overlay */}
-                {isDragSelecting && dragSelectStart && dragSelectEnd && (
-                  <div
-                    className="absolute pointer-events-none border-2 border-blue-500 bg-blue-500/10"
-                    style={{
-                      left: Math.min(dragSelectStart.x, dragSelectEnd.x),
-                      top: Math.min(dragSelectStart.y, dragSelectEnd.y),
-                      width: Math.abs(dragSelectEnd.x - dragSelectStart.x),
-                      height: Math.abs(dragSelectEnd.y - dragSelectStart.y),
-                    }}
-                  />
-                )}
-              </div>
-            )}
-
-            {/* Drag and Drop Overlay */}
-            {isDragOver && (
-              <div className="absolute inset-0 bg-blue-500/10 border-2 border-dashed border-blue-500 rounded-lg flex items-center justify-center z-10 pointer-events-none">
-                <div className="text-center space-y-3">
-                  <Upload className="w-16 h-16 text-blue-500 mx-auto animate-bounce" />
-                  <div className="space-y-1">
-                    <p className="text-lg font-semibold text-blue-400">Drop files to upload</p>
-                    <p className="text-sm text-blue-300/70">Release to start uploading to current folder</p>
-                  </div>
-                </div>
-              </div>
-            )}
+        {/* Drop to send: files dragged in from the Mac leave for the phone, so ember. */}
+        {isFileDragOver && (
+          <div className="pointer-events-none fixed inset-x-4 bottom-4 top-[7.5rem] z-30 grid place-items-center rounded-2xl border border-dashed border-recession/70 bg-void/80 backdrop-blur-[2px] sm:inset-x-6">
+            <div className="text-center">
+              <Upload className="mx-auto size-7 text-recession-soft" strokeWidth={1.5} />
+              <p className="mt-4 font-display text-2xl font-light">Send to {folderName}</p>
+              <p className="mt-1.5 text-sm text-approach-dim">Release to copy these files to the phone</p>
+            </div>
           </div>
         )}
       </div>
-      <TransferBubble transfers={transfers} onPause={pauseTransfer} onResume={resumeTransfer} onCancel={cancelTransfer} />
 
-      {/* Rename Dialog */}
-      {showRenameDialog && renameTarget && (
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4" onClick={() => setShowRenameDialog(false)}>
-          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-6 w-full max-w-md shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h2 className="text-xl font-bold text-white mb-4">Rename</h2>
-            <input
-              type="text"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              className="w-full bg-neutral-800 border border-neutral-700 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10"
-              placeholder="Enter new name"
-              autoFocus
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && newName.trim()) {
-                  renameFile(renameTarget.handle, newName);
-                  setShowRenameDialog(false);
-                  setRenameTarget(null);
-                } else if (e.key === 'Escape') {
-                  setShowRenameDialog(false);
-                  setRenameTarget(null);
-                }
-              }}
-            />
-            <div className="flex gap-3 mt-6">
-              <button
-                onClick={() => {
-                  setShowRenameDialog(false);
-                  setRenameTarget(null);
-                }}
-                className="flex-1 px-4 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-white transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => {
-                  if (newName.trim()) {
-                    renameFile(renameTarget.handle, newName);
-                    setShowRenameDialog(false);
-                    setRenameTarget(null);
-                  }
-                }}
-                disabled={!newName.trim()}
-                className="flex-1 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                Rename
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Rubber-band selection rectangle */}
+      {band && (
+        <div
+          className="pointer-events-none fixed z-30 rounded-sm border border-ring/80 bg-ring/[0.07]"
+          style={{
+            left: Math.min(band.x0, band.x1),
+            top: Math.min(band.y0, band.y1),
+            width: Math.abs(band.x1 - band.x0),
+            height: Math.abs(band.y1 - band.y0),
+          }}
+        />
       )}
 
-      {/* Create Folder Dialog */}
+      <TransferBubble transfers={transfers} onPause={pauseTransfer} onResume={resumeTransfer} onCancel={cancelTransfer} />
+
+      {renameTarget && (
+        <NameDialog
+          title="Rename"
+          initialName={renameTarget.filename}
+          placeholder="New name"
+          confirmLabel="Rename"
+          onSubmit={(name) => {
+            if (name !== renameTarget.filename) renameFile(renameTarget.handle, name);
+          }}
+          onClose={() => setRenameTarget(null)}
+        />
+      )}
+
       {showCreateFolderDialog && (
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4" onClick={() => setShowCreateFolderDialog(false)}>
-          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-6 w-full max-w-md shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h2 className="text-xl font-bold text-white mb-4">Create Folder</h2>
-            <input
-              type="text"
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              className="w-full bg-neutral-800 border border-neutral-700 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10"
-              placeholder="Enter folder name"
-              autoFocus
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && newFolderName.trim()) {
-                  createNewFolder(newFolderName);
-                  setShowCreateFolderDialog(false);
-                  setNewFolderName('');
-                } else if (e.key === 'Escape') {
-                  setShowCreateFolderDialog(false);
-                  setNewFolderName('');
-                }
+        <NameDialog
+          title={`New folder in ${folderName}`}
+          initialName=""
+          placeholder="Folder name"
+          confirmLabel="Create"
+          onSubmit={createNewFolder}
+          onClose={() => setShowCreateFolderDialog(false)}
+        />
+      )}
+
+      {deleteTargets && (
+        <Modal title={deleteTargets.length === 1 ? 'Delete from phone?' : `Delete ${deleteTargets.length} items from phone?`} onClose={() => setDeleteTargets(null)}>
+          <p className="leading-relaxed text-approach-dim">
+            {deleteTargets.length === 1
+              ? <><span className="break-all text-approach">{deleteTargets[0].filename}</span> will be permanently deleted from the phone.</>
+              : 'The selected items will be permanently deleted from the phone.'}
+            {deleteTargets.some(isFolder) && ' Folders are deleted with everything inside them.'}
+            {' '}This can&apos;t be undone.
+          </p>
+          <div className="mt-7 flex gap-3">
+            <button onClick={() => setDeleteTargets(null)} autoFocus className={clsx(dialogButton, 'border border-horizon text-approach-dim hover:text-approach')}>
+              Keep
+            </button>
+            <button
+              onClick={() => {
+                deleteFiles(deleteTargets.map(f => f.handle));
+                setDeleteTargets(null);
               }}
-            />
-            <div className="flex gap-3 mt-6">
-              <button
-                onClick={() => {
-                  setShowCreateFolderDialog(false);
-                  setNewFolderName('');
-                }}
-                className="flex-1 px-4 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-white transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => {
-                  if (newFolderName.trim()) {
-                    createNewFolder(newFolderName);
-                    setShowCreateFolderDialog(false);
-                    setNewFolderName('');
-                  }
-                }}
-                disabled={!newFolderName.trim()}
-                className="flex-1 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                Create
-              </button>
-            </div>
+              className={clsx(dialogButton, 'bg-recession font-medium text-white hover:bg-[#ff5a3f]')}
+            >
+              <Trash2 className="size-4" />
+              Delete
+            </button>
           </div>
-        </div>
+        </Modal>
       )}
 
       {/* Context Menu */}
       {contextMenu && (
         <div
-          className="fixed z-50 bg-neutral-900 border border-neutral-800 rounded-lg shadow-2xl py-1 min-w-48"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          onClick={(e) => e.stopPropagation()}
+          role="menu"
+          className="panel-orbit !bg-void-raised fixed z-50 min-w-52 p-1.5 shadow-[0_20px_50px_-15px_rgba(0,0,0,0.95)] animate-in fade-in zoom-in-95 duration-100"
+          style={{ left: Math.min(contextMenu.x, window.innerWidth - 220), top: Math.min(contextMenu.y, window.innerHeight - 200) }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
         >
           {contextMenu.file ? (
             <>
-              {contextMenu.file.format !== MtpObjectFormat.Association && (
-                <button
-                  onClick={() => {
-                    downloadFile(contextMenu.file!);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-4 py-2 text-left hover:bg-neutral-800 flex items-center gap-3 text-sm"
-                >
-                  <Download className="w-4 h-4" />
-                  Download
+              {isFolder(contextMenu.file) ? (
+                <button onClick={() => navigate(contextMenu.file!)} className={menuItem}>
+                  <FolderInput className="size-4" /> Open
+                </button>
+              ) : (
+                <button onClick={() => downloadFile(contextMenu.file!)} className={menuItem}>
+                  <Download className="size-4" /> Download to Mac
                 </button>
               )}
-              {contextMenu.file.format === MtpObjectFormat.Association && (
-                <button
-                  onClick={() => {
-                    navigate(contextMenu.file!);
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-4 py-2 text-left hover:bg-neutral-800 flex items-center gap-3 text-sm"
-                >
-                  <FolderInput className="w-4 h-4" />
-                  Open
-                </button>
-              )}
+              <button onClick={() => setRenameTarget(contextMenu.file)} className={menuItem}>
+                <Pencil className="size-4" /> Rename
+              </button>
+              <div className="my-1 h-px bg-horizon" />
               <button
                 onClick={() => {
-                  setRenameTarget(contextMenu.file!);
-                  setNewName(contextMenu.file!.filename);
-                  setShowRenameDialog(true);
-                  setContextMenu(null);
+                  const target = contextMenu.file!;
+                  // Right-clicking inside a multi-selection acts on the whole selection.
+                  requestDelete(selectedFiles.has(target.handle) && selectedFiles.size > 1 ? selectedItems() : [target]);
                 }}
-                className="w-full px-4 py-2 text-left hover:bg-neutral-800 flex items-center gap-3 text-sm"
+                className={clsx(menuItem, 'hover:!bg-recession/10 hover:!text-recession-soft')}
               >
-                <Edit2 className="w-4 h-4" />
-                Rename
-              </button>
-              <button
-                onClick={async () => {
-                  if (contextMenu.file) {
-                    await mtpDevice.deleteObject(contextMenu.file.handle);
-                    if (currentStorageId) {
-                      await loadFiles(currentStorageId, currentParentHandle);
-                    }
-                  }
-                  setContextMenu(null);
-                }}
-                className="w-full px-4 py-2 text-left hover:bg-red-500/10 text-red-400 flex items-center gap-3 text-sm"
-              >
-                <Trash2 className="w-4 h-4" />
-                Delete
+                <Trash2 className="size-4" /> Delete…
               </button>
             </>
           ) : (
             <>
-              <button
-                onClick={() => {
-                  selectAll();
-                  setContextMenu(null);
-                }}
-                className="w-full px-4 py-2 text-left hover:bg-neutral-800 flex items-center gap-3 text-sm"
-              >
-                <Check className="w-4 h-4" />
-                Select All
+              <button onClick={() => fileInputRef.current?.click()} className={menuItem}>
+                <Upload className="size-4" /> Send files here
               </button>
-              <button
-                onClick={() => {
-                  setShowCreateFolderDialog(true);
-                  setContextMenu(null);
-                }}
-                className="w-full px-4 py-2 text-left hover:bg-neutral-800 flex items-center gap-3 text-sm"
-              >
-                <FolderPlus className="w-4 h-4" />
-                New Folder
+              <button onClick={() => setShowCreateFolderDialog(true)} className={menuItem}>
+                <FolderPlus className="size-4" /> New folder
+              </button>
+              <button onClick={selectAll} className={menuItem}>
+                <CheckSquare className="size-4" /> Select all
               </button>
             </>
           )}
         </div>
       )}
 
-      {/* Details Panel */}
-      {showDetailsPanel && detailsFile && (
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4" onClick={() => setShowDetailsPanel(false)}>
-          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-6 w-full max-w-lg shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-start justify-between mb-4">
-              <h2 className="text-xl font-bold text-white">File Details</h2>
-              <button onClick={() => setShowDetailsPanel(false)} className="text-neutral-400 hover:text-white">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <p className="text-xs text-neutral-500 uppercase">Name</p>
-                <p className="text-white font-medium">{detailsFile.filename}</p>
+      {/* Details */}
+      {detailsFile && (
+        <Modal title={detailsFile.filename} onClose={() => setDetailsFile(null)} wide>
+          {thumbnails[detailsFile.handle] && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={thumbnails[detailsFile.handle]} alt="" className="mb-6 max-h-64 w-full rounded-lg border border-horizon object-contain bg-void" />
+          )}
+          <dl className="divide-y divide-horizon/60 border-y border-horizon/60 text-sm">
+            {[
+              ['Kind', isFolder(detailsFile) ? 'Folder' : (detailsFile.filename.includes('.') ? `${detailsFile.filename.split('.').pop()!.toUpperCase()} file` : 'File')],
+              ...(!isFolder(detailsFile) ? [['Size', formatBytes(detailsFile.compressedSize)]] : []),
+              ...(detailsFile.dateModified ? [['Modified', formatMtpDate(detailsFile.dateModified)]] : []),
+              ...(detailsFile.dateCreated ? [['Created', formatMtpDate(detailsFile.dateCreated)]] : []),
+              ['Where', [currentStorage?.name ?? 'Phone', ...currentPath.map(p => p.name)].join(' / ')],
+            ].map(([k, v]) => (
+              <div key={k} className="grid grid-cols-[6rem_1fr] gap-4 py-2.5">
+                <dt className="label-orbit !text-[0.625rem] pt-0.5 text-approach-faint">{k}</dt>
+                <dd className="break-all text-approach">{v}</dd>
               </div>
-
-              {detailsFile.format !== MtpObjectFormat.Association && (
-                <>
-                  <div>
-                    <p className="text-xs text-neutral-500 uppercase">Size</p>
-                    <p className="text-white">{formatBytes(detailsFile.compressedSize)}</p>
-                  </div>
-
-                  <div>
-                    <p className="text-xs text-neutral-500 uppercase">Type</p>
-                    <p className="text-white">{detailsFile.format === MtpObjectFormat.Association ? 'Folder' : 'File'}</p>
-                  </div>
-                </>
-              )}
-
-              {detailsFile.dateModified && (
-                <div>
-                  <p className="text-xs text-neutral-500 uppercase">Modified</p>
-                  <p className="text-white" title={detailsFile.dateModified}>
-                    {formatMtpDate(detailsFile.dateModified)}
-                  </p>
-                </div>
-              )}
-
-              {detailsFile.dateCreated && (
-                <div>
-                  <p className="text-xs text-neutral-500 uppercase">Created</p>
-                  <p className="text-white" title={detailsFile.dateCreated}>
-                    {formatMtpDate(detailsFile.dateCreated)}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="flex gap-3 mt-6">
+            ))}
+          </dl>
+          <div className="mt-7 flex gap-3">
+            <button onClick={() => setDetailsFile(null)} className={clsx(dialogButton, 'border border-horizon text-approach-dim hover:text-approach')}>
+              Close
+            </button>
+            {!isFolder(detailsFile) && (
               <button
-                onClick={() => setShowDetailsPanel(false)}
-                className="flex-1 px-4 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-white transition-colors"
+                onClick={() => {
+                  downloadFile(detailsFile);
+                  setDetailsFile(null);
+                }}
+                className={clsx(dialogButton, 'bg-disk font-medium text-white hover:bg-disk-bright hover:text-void')}
               >
-                Close
+                <Download className="size-4" />
+                Download to Mac
               </button>
-              {detailsFile.format !== MtpObjectFormat.Association && (
-                <button
-                  onClick={() => {
-                    downloadFile(detailsFile);
-                    setShowDetailsPanel(false);
-                  }}
-                  className="flex-1 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors flex items-center justify-center gap-2"
-                >
-                  <Download className="w-4 h-4" />
-                  Download
-                </button>
-              )}
-            </div>
+            )}
           </div>
-        </div>
+        </Modal>
       )}
     </main>
   );
 }
-
