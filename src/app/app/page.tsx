@@ -201,7 +201,8 @@ function ConnectTroubleshooting() {
         <li>Try another cable or USB port. Many cables only charge.</li>
         <li>Keep the phone unlocked with the screen on while it connects.</li>
         <li>
-          Quit other apps that use the phone: Android File Transfer, OpenMTP, Android Studio. If you use adb, run{' '}
+          Quit other apps that use the phone: Photos, Image Capture, Preview, Android File Transfer, OpenMTP, Android
+          Studio. Then unplug the phone and plug it back in. If you use adb, run{' '}
           <code className="font-mono text-approach">adb kill-server</code>.
         </li>
         <li>Samsung and some others ask &ldquo;Allow access to phone data?&rdquo; on the phone. Tap Allow.</li>
@@ -871,7 +872,7 @@ export default function Home() {
           placeholder="New name"
           confirmLabel="Rename"
           onSubmit={(name) => {
-            if (name !== renameTarget.filename) renameFile(renameTarget.handle, name);
+            if (name.trim() !== renameTarget.filename) renameFile(renameTarget.handle, name);
           }}
           onClose={() => setRenameTarget(null)}
         />
