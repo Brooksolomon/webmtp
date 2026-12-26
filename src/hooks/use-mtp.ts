@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { mtpDevice, MtpObjectInfo } from '@/lib/mtp/mtp-device';
+import { FolderNames, nameKey } from '@/lib/mtp/folder-names';
 import { DeviceBusyError, NoMtpInterfaceError, UsbManager, usbManager, type Bytes } from '@/lib/usb/usb-manager';
 import { MTP_ROOT_HANDLE, MtpObjectFormat } from '@/lib/mtp/constants';
 import { TransferControl, TransferController, errorMessage, isAbortError } from '@/lib/mtp/transfer-control';
@@ -491,6 +492,7 @@ export function useMtp() {
 
     const openPath = useCallback((stack: PathEntry[]) => {
         clearSelection();
+        setError(null);
         // A filter picked in one folder must not silently hide files in the next.
         setTypeFilter('all');
         const { storageId } = locationRef.current;
@@ -524,6 +526,7 @@ export function useMtp() {
     const openPhoneFolder = useCallback((storageId: number, path: PathEntry[]) => {
         if (storageId !== locationRef.current.storageId) setCurrentStorageId(storageId);
         clearSelection();
+        setError(null);
         setTypeFilter('all');
         setSearchQuery('');
         setNav(prev => {
@@ -784,6 +787,7 @@ export function useMtp() {
         // Resolve each folder path once, reusing folders that already exist on the device.
         const folderHandles = new Map<string, Promise<number>>([['', Promise.resolve(parent)]]);
         const createdFolders = new Set<number>();
+        const names = new FolderNames(storageId);
         const ensureFolder = (path: string): Promise<number> => {
             const known = folderHandles.get(path);
             if (known) return known;
@@ -795,10 +799,10 @@ export function useMtp() {
                 const parentHandle = await ensureFolder(parentPath);
                 if (!createdFolders.has(parentHandle)) {
                     const siblings = await mtpDevice.listObjects(storageId, parentHandle);
-                    const existing = siblings.find(item => isFolder(item) && item.filename === name);
+                    const existing = siblings.find(item => isFolder(item) && nameKey(item.filename) === nameKey(name));
                     if (existing) return existing.handle;
                 }
-                const handle = await mtpDevice.createFolder(name, parentHandle, storageId);
+                const handle = await names.claim(parentHandle, name, () => mtpDevice.createFolder(name, parentHandle, storageId));
                 createdFolders.add(handle);
                 return handle;
             })();
@@ -814,7 +818,8 @@ export function useMtp() {
             const sent = await runTransfer(queued[i], async (onProgress, control) => {
                 const destination = await ensureFolder(folderNames.join('/'));
                 const modified = file.lastModified ? new Date(file.lastModified) : new Date();
-                await mtpDevice.uploadFile(file, file.name, destination, storageId, onProgress, control, modified);
+                await names.claim(destination, file.name, () =>
+                    mtpDevice.uploadFile(file, file.name, destination, storageId, onProgress, control, modified));
             });
             if (sent) {
                 // The breadcrumb trail to the folder the file landed in, for "Show on phone".
@@ -908,6 +913,7 @@ export function useMtp() {
         const { storageId } = locationRef.current;
         if (storageId === null || handles.length === 0) return;
 
+        setError(null);
         const failures: string[] = [];
         for (const handle of handles) {
             try {
@@ -933,24 +939,52 @@ export function useMtp() {
     const deleteSelected = useCallback(() => deleteFiles(Array.from(selectedFiles)), [deleteFiles, selectedFiles]);
 
     const renameFile = useCallback((handle: number, newName: string) =>
-        mutate([handle], 'rename', h => mtpDevice.renameObject(h, newName.trim())), [mutate]);
+        mutate([handle], 'rename', (h, storageId) => {
+            const name = newName.trim();
+            const current = files.find(f => f.handle === h)?.filename;
+            if (current !== undefined && nameKey(current) === nameKey(name)) {
+                // Android would then list the one file twice, and deleting either entry deletes it.
+                throw new Error('the phone cannot change only upper and lower case. Use a different name');
+            }
+            return new FolderNames(storageId).claim(locationRef.current.parent, name, () => mtpDevice.renameObject(h, name));
+        }), [files, mutate]);
+
+    /** Moves or copies items into a folder, refusing any whose name is already used there. */
+    const transferInto = useCallback((
+        handles: number[],
+        targetParentHandle: number,
+        verb: string,
+        action: (handle: number, storageId: number, target: number) => Promise<unknown>,
+    ) => {
+        let names: FolderNames | null = null;
+        return mutate(handles, verb, async (handle, storageId) => {
+            const item = files.find(f => f.handle === handle);
+            if (!item) throw new Error('the item is no longer in this folder');
+            names ??= new FolderNames(storageId);
+            await names.claim(targetParentHandle, item.filename, () => action(handle, storageId, targetParentHandle));
+        });
+    }, [files, mutate]);
 
     const moveFiles = useCallback((handles: number[], targetParentHandle: number) =>
-        mutate(
+        transferInto(
             // A folder cannot be moved into itself.
             handles.filter(handle => handle !== targetParentHandle),
+            targetParentHandle,
             'move',
-            (handle, storageId) => mtpDevice.moveObject(handle, storageId, targetParentHandle),
-        ), [mutate]);
+            (handle, storageId, target) => mtpDevice.moveObject(handle, storageId, target),
+        ), [transferInto]);
 
     const copyFiles = useCallback((handles: number[], targetParentHandle: number) =>
-        mutate(handles, 'copy', (handle, storageId) => mtpDevice.copyObject(handle, storageId, targetParentHandle)), [mutate]);
+        transferInto(handles, targetParentHandle, 'copy',
+            (handle, storageId, target) => mtpDevice.copyObject(handle, storageId, target)), [transferInto]);
 
     const createNewFolder = useCallback(async (name: string) => {
         const { storageId, parent } = locationRef.current;
         if (storageId === null) return;
+        const folderName = name.trim();
+        setError(null);
         try {
-            await mtpDevice.createFolder(name.trim(), parent, storageId);
+            await new FolderNames(storageId).claim(parent, folderName, () => mtpDevice.createFolder(folderName, parent, storageId));
         } catch (err) {
             console.error(err);
             setError(`Failed to create folder: ${errorMessage(err)}`);

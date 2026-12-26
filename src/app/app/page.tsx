@@ -871,7 +871,7 @@ export default function Home() {
           placeholder="New name"
           confirmLabel="Rename"
           onSubmit={(name) => {
-            if (name !== renameTarget.filename) renameFile(renameTarget.handle, name);
+            if (name.trim() !== renameTarget.filename) renameFile(renameTarget.handle, name);
           }}
           onClose={() => setRenameTarget(null)}
         />

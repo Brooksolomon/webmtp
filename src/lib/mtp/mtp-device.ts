@@ -71,6 +71,7 @@ const FRIENDLY_ERRORS: Partial<Record<number, string>> = {
     [MtpResponseCode.OperationNotSupported]: 'the device does not support this operation',
     [MtpResponseCode.PartialDeletion]: 'only some items could be deleted',
     [MtpResponseCode.SessionNotOpen]: 'the session was closed by the device',
+    [MtpResponseCode.GeneralError]: 'the phone refused without giving a reason',
 };
 
 export class MtpError extends Error {
