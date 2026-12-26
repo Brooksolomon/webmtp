@@ -25,7 +25,7 @@ export class NoMtpInterfaceError extends Error {
 /** Another app on this computer holds the phone's MTP interface. */
 export class DeviceBusyError extends Error {
     constructor() {
-        super('Another app is using your phone. Quit Android File Transfer, OpenMTP, Android Studio or any other phone app on this Mac, then try again.');
+        super('Another app is using your phone. Quit Photos, Image Capture, Preview, Android File Transfer, OpenMTP and Android Studio, then unplug the phone, plug it back in and try again.');
         this.name = 'DeviceBusyError';
     }
 }

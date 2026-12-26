@@ -49,7 +49,8 @@ WebMTP is an open-source replacement for Google's discontinued *Android File Tra
 ### Troubleshooting
 
 - **Phone not in the list?** Try another cable or USB port — many cables only charge. Keep the phone unlocked.
-- **"Another app is using your phone"** — quit Android File Transfer, OpenMTP, Android Studio or other phone apps. If you use adb, run `adb kill-server`. If WebMTP is open in another tab, use **Use phone here**.
+- **"Another app is using your phone"** — quit Photos, Image Capture, Preview, Android File Transfer, OpenMTP, Android Studio or other phone apps, then replug the phone. If you use adb, run `adb kill-server`. If WebMTP is open in another tab, use **Use phone here**.
+- **Still busy on macOS?** The system's camera service, `ptpcamerad`, can keep hold of the phone and restarts when stopped. Run `while true; do pkill -9 ptpcamerad; sleep 0.2; done` in Terminal, connect in WebMTP, then press Ctrl+C.
 - **Samsung** phones may ask *"Allow access to phone data?"* — tap **Allow**.
 - **Slow transfers?** Many USB-C cables are USB 2 only (about 35 MB/s at best). A cable rated USB 3 / 5 Gbps, plugged straight into the computer, is much faster on phones that support it.
 
